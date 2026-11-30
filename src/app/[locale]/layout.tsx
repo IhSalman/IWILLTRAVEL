@@ -9,6 +9,7 @@ import { routing } from '@/i18n/routing';
 import { SpeedInsights } from '@vercel/speed-insights/next';
 import { Analytics } from '@vercel/analytics/next';
 import { ClarityAnalytics } from '@/components/analytics/ClarityAnalytics';
+import { SiteTracker } from '@/components/analytics/SiteTracker';
 import { GlobalErrorBoundary } from '@/components/layout/ErrorBoundary';
 import { Toaster } from 'sonner';
 
@@ -126,6 +127,7 @@ export default async function RootLayout({
                 <SpeedInsights />
                 <Analytics />
                 <ClarityAnalytics />
+                <SiteTracker />
             </body>
         </html>
     );

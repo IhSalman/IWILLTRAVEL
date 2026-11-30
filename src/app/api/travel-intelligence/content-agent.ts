@@ -62,7 +62,7 @@ Return ONLY JSON matching exactly:
   ],
   "itinerary": "Detailed day-by-day suggested itinerary based on real data. Use markdown formatting."
 }`;
-    const { text } = await generateContent(prompt);
+    const { text } = await generateContent(prompt, { usage: { feature: 'blog-content:writer' } });
     return safeParseLLM(text);
 }
 
@@ -94,7 +94,7 @@ Return ONLY a JSON matching exactly:
   "food_image_query": "${city.toLowerCase()},food",
   "food_alt": "${city} local food"
 }`;
-    const { text } = await generateContent(prompt);
+    const { text } = await generateContent(prompt, { usage: { feature: 'blog-content:images' } });
     return safeParseLLM(text);
 }
 
@@ -119,7 +119,7 @@ Return ONLY a JSON matching exactly:
     "Tip 3 (e.g. things to avoid)"
   ]
 }`;
-    const { text } = await generateContent(prompt);
+    const { text } = await generateContent(prompt, { usage: { feature: 'blog-content:enrichment' } });
     return safeParseLLM(text);
 }
 
@@ -167,7 +167,7 @@ Return ONLY a JSON matching exactly:
   "seoTitle": "[SEO Title]",
   "seoKeywords": "${city}, travel guide, best places, itinerary"
 }`;
-    const { text } = await generateContent(prompt);
+    const { text } = await generateContent(prompt, { usage: { feature: 'blog-content:seo' } });
     return safeParseLLM(text);
 }
 
@@ -196,7 +196,7 @@ Return ONLY JSON matching the EXACT same schema as the existing blog content, bu
     "food_image_url": "...",
     "tips": ["..."]
 }`;
-    const { text } = await generateContent(prompt);
+    const { text } = await generateContent(prompt, { usage: { feature: 'blog-content:update' } });
     return safeParseLLM(text);
 }
 

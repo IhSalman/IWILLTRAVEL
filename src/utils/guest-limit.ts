@@ -6,9 +6,9 @@
  * Not perfectly atomic, but enough to stop a single visitor or bot from
  * running up Google Places / LLM costs.
  */
-import crypto from 'node:crypto';
 import { headers } from 'next/headers';
 import { getCache, setCache } from '@/utils/cache';
+import { getClientIp, sha256 } from '@/lib/analytics/hash';
 
 export const GUEST_DAILY_LIMITS = {
     itinerary: 1,
@@ -20,12 +20,8 @@ export type GuestFeature = keyof typeof GUEST_DAILY_LIMITS;
 
 async function getClientIpHash(): Promise<string> {
     const h = await headers();
-    const ip =
-        h.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-        h.get('x-real-ip') ||
-        'unknown';
     const salt = process.env.GUEST_IP_SALT || 'iwilltravel-guest';
-    return crypto.createHash('sha256').update(`${salt}:${ip}`).digest('hex').slice(0, 32);
+    return sha256(`${salt}:${getClientIp(h)}`);
 }
 
 /** Returns true and records the use if the guest is still under today's limit. */

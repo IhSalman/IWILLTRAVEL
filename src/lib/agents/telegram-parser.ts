@@ -135,6 +135,7 @@ Rules:
         const { data } = await generateStructuredWithRetry(prompt, ParsedTripIntentSchema, {
             role: 'analytical',
             maxRetries: 1,
+            usage: { feature: 'telegram-parse' },
         });
         return data as AgentInput;
     } catch (err) {

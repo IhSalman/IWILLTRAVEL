@@ -30,6 +30,8 @@ export interface PdfStop {
     mealNearby?: string;
     accessibility?: string;
     verified: boolean;
+    /** Google place ID: used to refresh an expired photo of exactly this place. */
+    placeId?: string;
     photoUrl?: string | null; // source URL (resolved to `photo` by the loader)
     photo?: PdfImage;
     lat?: number;
@@ -49,6 +51,8 @@ export interface PdfDay {
     totalTransitMinutes: number;
     totalKm: number;
     routeUrl?: string;
+    /** Encoded polylines of the day's real route legs (drawn on the static map). */
+    routePolylines?: string[];
     map?: PdfImage;
     eat: PdfLink[];
     more: PdfLink[];

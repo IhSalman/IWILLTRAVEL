@@ -9,6 +9,7 @@
  */
 import { z } from 'zod';
 import { executeItineraryPipeline } from '@/lib/agents/pipeline';
+import { computeItineraryMetrics } from '@/lib/agents/pipeline-metrics';
 import { buildItineraryPdfModel } from '@/lib/pdf/build-model';
 import { generateStructuredWithRetry } from '@/utils/ai-config';
 import { getSiteUrl } from '@/utils/site-url';
@@ -125,7 +126,7 @@ export async function buildGroundedGuide(topic: GuideTopic): Promise<BuiltGuide>
                 currency: 'EUR',
             },
             undefined,
-            { userId: null }
+            { userId: null, featurePrefix: 'seo:' }
         );
     const minStops = (r: Awaited<ReturnType<typeof planTrip>>) =>
         Math.min(...((r.itinerary as any).days || []).map((d: any) => d.activities?.length ?? 0), 99);
@@ -230,9 +231,9 @@ Rules:
 Return JSON: { "beforeYouGo": [{ "topic": "<one of the topics>", "tip": "..." }] }`;
 
     const [prose, practical] = await Promise.all([
-        generateStructuredWithRetry(prompt, ProseSchema, { role: 'creative', maxRetries: 2 }),
+        generateStructuredWithRetry(prompt, ProseSchema, { role: 'creative', maxRetries: 2, usage: { feature: 'seo:guide-prose' } }),
         // Optional section: a failure here must not block the guide.
-        generateStructuredWithRetry(practicalPrompt, PracticalSchema, { role: 'creative', maxRetries: 2 }).catch(() => null),
+        generateStructuredWithRetry(practicalPrompt, PracticalSchema, { role: 'creative', maxRetries: 2, usage: { feature: 'seo:guide-practical' } }).catch(() => null),
     ]);
     const p = prose.data;
     const seen = new Set<string>();
@@ -254,6 +255,12 @@ Return JSON: { "beforeYouGo": [{ "topic": "<one of the topics>", "tip": "..." }]
     if (verifiedRate < 0.9) reasons.push(`only ${Math.round(verifiedRate * 100)}% of stops verified (need 90%)`);
     if (photoRate < 0.5) reasons.push(`only ${Math.round(photoRate * 100)}% of stops have photos (need 50%)`);
     if (!p.seoTitle.toLowerCase().includes(city.toLowerCase())) reasons.push('title does not mention the destination');
+    // Geography: every published stop must be inside the destination (checked on the final plan).
+    const geo = computeItineraryMetrics(it, topic.days);
+    if (geo.wrongCountryStops || geo.outOfBoundsStops) {
+        reasons.push(`${geo.wrongCountryStops + geo.outOfBoundsStops} stop(s) outside ${it.blackboardState?.destination?.label || city}`);
+    }
+    if (geo.placeIdCoverage < 1) reasons.push(`only ${Math.round(geo.placeIdCoverage * 100)}% of stops have a Google place ID`);
 
     const heroStop = [...allStops]
         .filter((s) => s.photoUrl)

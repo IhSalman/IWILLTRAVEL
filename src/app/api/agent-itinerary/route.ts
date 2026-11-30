@@ -1,7 +1,9 @@
 /**
  * Agent Itinerary API Route
  *
- * Standardized 8-agent pipeline orchestration (Agent 1 - Agent 8):
+ * Agent 0 (destination resolver) runs here first: an ambiguous name returns
+ * 409 with candidates so the traveller picks the exact place. Then the
+ * standardized pipeline (Agent 1 - Agent 8) runs inside that place's boundary:
  *
  *   Agent 1  -> Discovery (Deterministic Grounding - Google Places)
  *   Agent 2  -> Planning (LLM Strategy - Skeleton Generation)
@@ -17,13 +19,16 @@
 
 import { NextResponse } from 'next/server';
 import crypto from 'node:crypto';
-import { getCache, setCache } from '@/utils/cache';
+import { getFreshCache, setCache } from '@/utils/cache';
 import { deductUsage, deductCredits } from '@/utils/usage';
-import { getActiveModel, logAiUsage } from '@/utils/ai-config';
+import { trackEvent } from '@/lib/analytics/track-event';
 import { requirePlan } from '@/utils/require-plan';
 import type { AgentLog, StreamEvent } from './types';
 import { executeItineraryPipeline } from '@/lib/agents/pipeline';
 import { AgentRequestSchema } from './request-schema';
+import { resolveTripDestination } from '@/lib/geo/destination-api';
+import { allowIp } from '@/lib/geo/rate-limit';
+import { ITINERARY_CACHE_TTL_MS } from '@/lib/geo/verification-config';
 
 // Input validation lives in ./request-schema (shared with background jobs).
 
@@ -40,17 +45,42 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: 'Invalid request', details: preParsed.error.flatten() }, { status: 400 });
     }
 
+    // Agent 0 runs before the quota check, so a "Did you mean…?" answer never costs a trip.
+    if (!allowIp(req.headers, 'itinerary-resolve', 20)) {
+        return NextResponse.json({ error: 'Too many requests. Please wait a minute.' }, { status: 429 });
+    }
+    const outcome = await resolveTripDestination({
+        destination: preParsed.data.destination,
+        destinationPlaceId: preParsed.data.destinationPlaceId,
+        interactive: true,
+    });
+    if (outcome.status === 'ambiguous') {
+        return NextResponse.json(
+            { needsDestinationChoice: true, query: outcome.query, candidates: outcome.candidates },
+            { status: 409 }
+        );
+    }
+    if (outcome.status === 'not_found') {
+        return NextResponse.json(
+            { error: `We couldn't find "${preParsed.data.destination}". Please pick a destination from the suggestions.` },
+            { status: 422 }
+        );
+    }
+    const destination = outcome.destination;
+
     const planResult = await requirePlan('itinerary', { allowGuest: true });
     if ('error' in planResult) return planResult.error;
     const { user, useCredits } = planResult;
 
     try {
-        const input = preParsed.data;
+        const input = { ...preParsed.data, resolvedDestination: destination };
 
-        // Cache lookup
-        const hash = crypto.createHash('sha256').update(JSON.stringify(input)).digest('hex');
-        const cacheKey = `agent_itinerary_${hash}`;
-        const cached: any = await getCache(cacheKey);
+        // Cache lookup: keyed by the resolved place, not the typed text, and rebuilt weekly
+        // because opening hours and closures change.
+        const { resolvedDestination: _r, destination: _d, destinationPlaceId: _p, ...rest } = input;
+        const hash = crypto.createHash('sha256').update(JSON.stringify({ ...rest, placeId: destination.placeId })).digest('hex');
+        const cacheKey = `agent_itinerary_v2_${hash}`;
+        const cached: any = await getFreshCache(cacheKey, ITINERARY_CACHE_TTL_MS);
         if (cached) {
             const payload = cached?.itinerary
                 ? { ...cached, fromCache: true }
@@ -81,14 +111,15 @@ export async function POST(req: Request) {
 
                     const { itinerary, research, flightAnalysis, agentLogs, totalMs } = result;
 
-                    const resultData = { 
-                        itinerary, 
-                        flights: research.flights, 
-                        hotels: research.hotels, 
-                        flightAnalysis, 
-                        agents: agentLogs, 
-                        totalMs, 
-                        fromCache: false 
+                    const resultData = {
+                        itinerary,
+                        destination: { placeId: destination.placeId, label: destination.label, kind: destination.kind },
+                        flights: research.flights,
+                        hotels: research.hotels,
+                        flightAnalysis,
+                        agents: agentLogs,
+                        totalMs,
+                        fromCache: false,
                     };
                     
                     controller.enqueue(encoder.encode(`event: result\ndata: ${JSON.stringify(resultData)}\n\n`));
@@ -105,22 +136,12 @@ export async function POST(req: Request) {
                     }
                     await setCache(cacheKey, resultData).catch(() => {});
 
-                    // Best-effort analytics only
-                    (async () => {
-                        const activeModelName = await getActiveModel();
-                        const totalInputTokens = (result.itinerary._tokens?.inputTokens || 0); // Simplified for now
-                        const totalOutputTokens = (result.itinerary._tokens?.outputTokens || 0);
-                        
-                        await logAiUsage({
-                            userId: user ? user.id : null,
-                            featureType: 'agent_itinerary',
-                            inputTokens: totalInputTokens,
-                            outputTokens: totalOutputTokens,
-                            totalTokens: totalInputTokens + totalOutputTokens,
-                            model: activeModelName,
-                            requestData: { destination: input.destination, days: input.days },
-                        }).catch(() => {});
-                    })();
+                    // Token usage is logged per LLM call inside the pipeline (ai_usage_logs).
+                    await trackEvent(
+                        'itinerary_generated',
+                        { destination: destination.label, days: input.days, source: 'web', guest: !user },
+                        { userId: user?.id, headers: req.headers },
+                    );
 
                     controller.close();
                 } catch (error: any) {

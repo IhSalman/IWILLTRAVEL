@@ -11,22 +11,24 @@ import { Check, Loader2, AlertCircle } from 'lucide-react';
 import type { AgentLog } from '@/app/api/agent-itinerary/types';
 
 const STEPS = [
-    { key: 'Agent 1: Discovery', label: 'Finding real places', note: 'Live map data' },
+    { key: 'Agent 0: Destination', label: 'Pinning your destination', note: 'Exact place & boundary' },
+    { key: 'Agent 1: Discovery', label: 'Finding real places', note: 'Only inside that boundary' },
     { key: 'Agent 2: Planning', label: 'Sketching your days', note: 'Day-by-day outline' },
     { key: 'Agent 3: Research', label: 'Checking hours & ratings', note: 'Flights and stays too' },
     { key: 'Agent 4: Logic Checker', label: 'Checking the budget', note: 'Times and costs add up' },
-    { key: 'Agent 5: Experience', label: 'Adding local favourites', note: 'Food and hidden spots' },
     { key: 'Agent 6: Logistics', label: 'Ordering the route', note: 'Fewer back-and-forths' },
+    { key: 'Agent 5: Meals', label: 'Picking lunch & dinner', note: 'Next to each day\'s stops' },
     { key: 'Agent 7: Sustainability', label: 'Estimating footprint', note: 'CO₂ per day' },
-    { key: 'Agent 8: Composer', label: 'Writing your plan', note: 'Almost there' },
+    { key: 'Agent 8: Composer', label: 'Writing your plan', note: 'From verified facts' },
+    { key: 'Agent 9: Verifier', label: 'Final check', note: 'Every place re-checked' },
 ];
 
 const STAGE_TO_AGENTS: Record<string, string[]> = {
-    planning: ['Agent 1: Discovery', 'Agent 2: Planning'],
+    planning: ['Agent 0: Destination', 'Agent 1: Discovery', 'Agent 2: Planning'],
     researching: ['Agent 3: Research', 'Agent 4: Logic Checker'],
-    enriching: ['Agent 5: Experience'],
+    enriching: ['Agent 5: Meals'],
     optimizing: ['Agent 6: Logistics', 'Agent 7: Sustainability'],
-    composing: ['Agent 8: Composer'],
+    composing: ['Agent 8: Composer', 'Agent 9: Verifier'],
 };
 
 const ROUTE = 'M 20 70 C 140 -10, 300 -10, 420 40 S 640 110, 780 30';

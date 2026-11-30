@@ -7,6 +7,7 @@
  */
 import { photoNameFromUrl, resolvePlacePhotoUri } from '@/lib/place-photos';
 import { cached, DAY_MS } from '@/utils/cache';
+import { trackedFetch } from '@/lib/usage/api-usage';
 import type { ItineraryPdfModel, PdfDay, PdfImage } from './types';
 
 const ALLOWED_IMAGE_HOSTS = [/(^|\.)googleusercontent\.com$/i, /^images\.unsplash\.com$/i, /^plus\.unsplash\.com$/i];
@@ -21,7 +22,7 @@ function detectFormat(buf: Buffer): PdfImage['format'] | null {
 
 async function fetchImage(url: string): Promise<PdfImage | null> {
     try {
-        const res = await fetch(url, { signal: AbortSignal.timeout(10_000), redirect: 'follow' });
+        const res = await trackedFetch(url, { signal: AbortSignal.timeout(10_000), redirect: 'follow' });
         if (!res.ok) return null;
         const buf = Buffer.from(await res.arrayBuffer());
         if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) return null;
@@ -60,24 +61,23 @@ export async function loadPhoto(url: string | null | undefined, width = 800): Pr
 }
 
 /**
- * Current Places photo resource name for a place, looked up by name + area.
- * Used when a stored photo reference has expired (Google rotates them) or a stop
- * has no photo. Cached for 30 days.
+ * Current photo resource name for exactly this place (by Google place ID).
+ * Used when a stored photo reference has expired (Google rotates them).
+ * Never searches by name, which could return a photo of a different place.
+ * Cached for 30 days.
  */
-async function findPlacePhotoName(query: string): Promise<string | null> {
+async function findPlacePhotoName(placeId: string): Promise<string | null> {
     const key = process.env.GOOGLE_PLACES_API_KEY;
-    if (!key || !query.trim()) return null;
-    return cached<string | null>(`pdfphoto:v1:${query.trim().toLowerCase()}`, 30 * DAY_MS, async () => {
+    if (!key || !/^[\w-]{10,300}$/.test(placeId)) return null;
+    return cached<string | null>(`pdfphoto:v2:${placeId}`, 30 * DAY_MS, async () => {
         try {
-            const res = await fetch('https://places.googleapis.com/v1/places:searchText', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': 'places.photos.name' },
-                body: JSON.stringify({ textQuery: query, maxResultCount: 1, languageCode: 'en' }),
+            const res = await trackedFetch(`https://places.googleapis.com/v1/places/${placeId}`, {
+                headers: { 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': 'photos' },
                 signal: AbortSignal.timeout(8000),
             });
             if (!res.ok) return null;
             const data = await res.json();
-            const name = data?.places?.[0]?.photos?.[0]?.name;
+            const name = data?.photos?.[0]?.name;
             return typeof name === 'string' ? name : null;
         } catch {
             return null;
@@ -85,11 +85,11 @@ async function findPlacePhotoName(query: string): Promise<string | null> {
     });
 }
 
-/** Stored photo first; if it fails or is missing, the place's current photo. */
-export async function loadPhotoWithFallback(url: string | null | undefined, query: string, width = 800): Promise<PdfImage | null> {
+/** Stored photo first; if it fails or is missing, the same place's current photo. */
+export async function loadPhotoWithFallback(url: string | null | undefined, placeId: string | undefined, width = 800): Promise<PdfImage | null> {
     const direct = await loadPhoto(url, width);
-    if (direct) return direct;
-    const name = await findPlacePhotoName(query);
+    if (direct || !placeId) return direct;
+    const name = await findPlacePhotoName(placeId);
     return name ? loadPhoto(`/api/place-photo?name=${encodeURIComponent(name)}`, width) : null;
 }
 
@@ -116,10 +116,14 @@ export async function loadDayMap(day: PdfDay): Promise<PdfImage | null> {
     const markers = pts
         .map((s) => `&markers=${encodeURIComponent(`color:0xE8853A|label:${s.index}|${s.lat},${s.lng}`)}`)
         .join('');
-    const path =
-        pts.length > 1
-            ? `&path=${encodeURIComponent(`color:0x16171BAA|weight:3|${pts.map((s) => `${s.lat},${s.lng}`).join('|')}`)}`
-            : '';
+    // Real route lines when the trip has them (same routes as the app); straight lines otherwise.
+    const encoded = (day.routePolylines || [])
+        .map((p) => `&path=${encodeURIComponent(`color:0x16171BCC|weight:4|enc:${p}`)}`)
+        .join('');
+    const straight =
+        pts.length > 1 ? `&path=${encodeURIComponent(`color:0x16171BAA|weight:3|${pts.map((s) => `${s.lat},${s.lng}`).join('|')}`)}` : '';
+    // Static Maps URLs are limited to 16,384 characters.
+    const path = encoded && encoded.length < 12_000 ? encoded : straight;
     const url = `https://maps.googleapis.com/maps/api/staticmap?size=640x300&scale=2&maptype=roadmap${style}${markers}${path}&key=${key}`;
     return fetchImage(url);
 }
@@ -146,7 +150,7 @@ export async function loadPdfAssets(model: ItineraryPdfModel): Promise<{ photos:
 
     await Promise.all([
         mapLimit(stops, 6, async (s) => {
-            const img = await loadPhotoWithFallback(s.photoUrl, `${s.title}, ${s.address || city}`, 800);
+            const img = await loadPhotoWithFallback(s.photoUrl, s.placeId, 800);
             if (img) {
                 s.photo = img;
                 photos++;
@@ -155,7 +159,7 @@ export async function loadPdfAssets(model: ItineraryPdfModel): Promise<{ photos:
         (async () => {
             if (!coverStop) return;
             model.cover =
-                (await loadPhotoWithFallback(coverStop.photoUrl, `${coverStop.title}, ${coverStop.address || city}`, 1200)) ??
+                (await loadPhotoWithFallback(coverStop.photoUrl, coverStop.placeId, 1200)) ??
                 undefined;
         })(),
         mapLimit(model.days, 4, async (d) => {

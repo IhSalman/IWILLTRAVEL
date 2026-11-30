@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { requirePlan } from '@/utils/require-plan';
 import { deductUsage, deductCredits } from '@/utils/usage';
-import { streamContent, logAiUsage } from '@/utils/ai-config';
+import { streamContent } from '@/utils/ai-config';
 
 const MAX_TEXT_LENGTH = 5_000;
 
@@ -39,9 +39,10 @@ export async function POST(req: Request) {
 Do not output in English unless ${safeTargetLang} is English. 
 Text: "${safeText}"`;
 
-        const { stream, model, getUsage } = await streamContent(prompt, {
+        const { stream, getUsage } = await streamContent(prompt, {
             role: 'analytical',
-            systemInstruction
+            systemInstruction,
+            usage: { userId: user?.id, feature: 'translate-stream' },
         });
 
         // We wrap the stream to log usage once it finishes
@@ -56,12 +57,6 @@ Text: "${safeText}"`;
                     if (done) break;
                 }
                 const usage = await getUsage();
-                logAiUsage({
-                    userId: user?.id || 'guest',
-                    featureType: 'translate-stream',
-                    ...usage,
-                    model,
-                }).catch(() => {});
 
                 if (user) {
                     if (useCredits) deductCredits(user.id, 1).catch(() => {});

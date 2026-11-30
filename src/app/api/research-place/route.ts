@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { requireAuth } from '@/utils/auth';
 import { getCache, setCache } from '@/utils/cache';
+import { trackedFetch } from '@/lib/usage/api-usage';
 
 export const dynamic = 'force-dynamic';
 
@@ -85,7 +86,7 @@ async function searchPlaceNew(destination: string, apiKey: string) {
         'places.accessibilityOptions',
     ].join(',');
 
-    const res = await fetch(url, {
+    const res = await trackedFetch(url, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
@@ -136,7 +137,7 @@ async function getNearbyPlacesNew(
         cafe: 'cafe',
     };
 
-    const res = await fetch(url, {
+    const res = await trackedFetch(url, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
@@ -185,7 +186,7 @@ async function getAirQualityData(lat: number, lng: number, apiKey: string): Prom
     aqi: number; category: string; dominantPollutant: string; color: string;
 } | null> {
     try {
-        const res = await fetch('https://airquality.googleapis.com/v1/currentConditions:lookup', {
+        const res = await trackedFetch('https://airquality.googleapis.com/v1/currentConditions:lookup', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': apiKey },
             body: JSON.stringify({

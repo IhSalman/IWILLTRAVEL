@@ -44,7 +44,18 @@ export default function TermsPage() {
                     </section>
 
                     <section className="space-y-2.5">
-                        <h2 className="text-lg font-semibold text-white">3. Community Contributions</h2>
+                        <h2 className="text-lg font-semibold text-white">3. Flight & Hotel Prices and Affiliate Links</h2>
+                        <p>
+                            Flight and hotel prices come from partners (Travelpayouts/Aviasales, Duffel, LiteAPI). Flight prices
+                            marked &quot;recent&quot; were found in the last 48 hours and may have changed. We don&apos;t sell
+                            tickets or rooms: you book directly with the partner (such as Aviasales, Booking.com, Agoda or
+                            Trip.com), whose terms and final price apply. We may earn a commission when you book through our
+                            links, at no extra cost to you. Commissions never change how we rank results.
+                        </p>
+                    </section>
+
+                    <section className="space-y-2.5">
+                        <h2 className="text-lg font-semibold text-white">4. Community Contributions</h2>
                         <p>
                             You retain ownership of itineraries and community travel reports you create. By posting to the
                             public Traveler Community, you grant iWillTravel permission to display that post to other travelers
@@ -53,7 +64,7 @@ export default function TermsPage() {
                     </section>
 
                     <section className="space-y-2.5">
-                        <h2 className="text-lg font-semibold text-white">4. Contact</h2>
+                        <h2 className="text-lg font-semibold text-white">5. Contact</h2>
                         <p>
                             Questions regarding billing, enterprise licensing, or these terms can be sent to{' '}
                             <a href="mailto:hello@iwilltravel.app" className="text-sky-300 hover:underline">hello@iwilltravel.app</a>.

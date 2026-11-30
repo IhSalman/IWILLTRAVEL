@@ -2,7 +2,10 @@
 import { z } from 'zod';
 
 export const AgentRequestSchema = z.object({
-    destination: z.string().min(2),
+    destination: z.string().min(2).max(200),
+    /** Google place ID picked from the destination autocomplete. */
+    destinationPlaceId: z.string().regex(/^[\w-]{10,300}$/).optional(),
+    dietary: z.enum(['none', 'halal', 'vegetarian', 'vegan']).optional().default('none'),
     days: z.number().int().min(1).max(30),
     startDate: z.string().optional(),
     endDate: z.string().optional(),

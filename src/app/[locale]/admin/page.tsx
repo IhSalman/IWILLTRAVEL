@@ -1,5 +1,6 @@
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
+import { redirect } from 'next/navigation';
+import { createAdminClient } from '@/utils/supabase/admin';
+import { requireAdmin } from '@/utils/require-admin';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Users, Map, Cpu, MousePointerClick, Trash2, DollarSign, Brain } from 'lucide-react';
 import { MODEL_PRICING } from '@/utils/ai-config';
@@ -7,27 +8,11 @@ import { MODEL_PRICING } from '@/utils/ai-config';
 export const dynamic = 'force-dynamic';
 
 export default async function AdminDashboardPage() {
-    const cookieStore = await cookies();
-    const supabase = createServerClient(
-        process.env.NEXT_PUBLIC_SUPABASE_URL!,
-        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-        {
-            cookies: {
-                getAll() {
-                    return cookieStore.getAll();
-                },
-                setAll(cookiesToSet) {
-                    try {
-                        cookiesToSet.forEach(({ name, value, options }) =>
-                            cookieStore.set(name, value, options)
-                        );
-                    } catch {
-                        // The `setAll` method was called from a Server Component.
-                    }
-                },
-            },
-        }
-    );
+    // Site-wide totals need the service role (RLS limits user clients to their own rows),
+    // so check admin here too rather than relying only on src/proxy.ts.
+    const auth = await requireAdmin();
+    if ('error' in auth) redirect('/');
+    const supabase = createAdminClient();
 
     // Fetch aggregated statistics
     const { count: usersCount } = await supabase

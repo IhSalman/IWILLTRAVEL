@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { motion, AnimatePresence } from 'framer-motion';
 import { toast } from 'sonner';
 import { Link, useRouter } from '@/i18n/routing';
@@ -8,6 +9,7 @@ import {
     readCheckoutIntent,
     checkoutIntentQuery,
     startPlanCheckout,
+    checkReturnedCheckout,
     type CheckoutIntent,
 } from '@/lib/checkout-client';
 import {
@@ -16,6 +18,17 @@ import {
     CalendarDays, ChevronDown, Send, Compass
 } from 'lucide-react';
 import { PLAN_PRICING } from '@/utils/plan-limits';
+
+// Stripe's code is only downloaded when a buyer actually opens checkout.
+const EmbeddedCheckoutModal = dynamic(() => import('@/components/billing/EmbeddedCheckoutModal'), { ssr: false });
+
+function checkoutLabels({ plan, billing }: CheckoutIntent) {
+    const price = PLAN_PRICING[plan];
+    return {
+        title: `Upgrade to ${plan === 'pro' ? 'Pro' : 'Starter'}`,
+        subtitle: billing === 'yearly' ? `€${price.yearly} billed yearly` : `€${price.monthly} billed monthly`,
+    };
+}
 
 // ─────────────────────────────────────────────
 // ENTERPRISE CONTACT MODAL
@@ -325,6 +338,7 @@ export default function PricingClient() {
     const [enterpriseOpen, setEnterpriseOpen] = useState(false);
     const [openFaq, setOpenFaq] = useState<number | null>(null);
     const [checkoutPlan, setCheckoutPlan] = useState<string | null>(null);
+    const [embeddedCheckout, setEmbeddedCheckout] = useState<{ clientSecret: string; intent: CheckoutIntent } | null>(null);
     const router = useRouter();
     const resumeHandled = useRef(false);
 
@@ -336,6 +350,11 @@ export default function PricingClient() {
             router.push(`/signup${checkoutIntentQuery(intent)}`);
             return;
         }
+        if (result.status === 'embedded') {
+            setEmbeddedCheckout({ clientSecret: result.clientSecret, intent });
+            setCheckoutPlan(null);
+            return;
+        }
         if (result.status === 'error') {
             toast.error(result.message);
             setCheckoutPlan(null);
@@ -343,13 +362,42 @@ export default function PricingClient() {
         // 'redirecting': keep the button in its loading state while Stripe loads.
     };
 
+    const closeEmbeddedCheckout = useCallback(() => setEmbeddedCheckout(null), []);
+
+    // Card payment finished inside the form. The webhook activates the plan;
+    // the dashboard picks it up from there.
+    const completeEmbeddedCheckout = useCallback(() => {
+        setEmbeddedCheckout(null);
+        toast.success('Payment received — your plan is being activated.');
+        router.push('/dashboard?checkout=success');
+    }, [router]);
+
     // Resume checkout after signup/login (/pricing?checkout=pro&billing=monthly),
-    // and confirm a cancelled checkout.
+    // confirm a cancelled checkout, and report on buyers Stripe sent back
+    // from a redirect-based payment method (/pricing?session_id=cs_...).
     useEffect(() => {
         if (resumeHandled.current) return;
         resumeHandled.current = true;
 
         const params = new URLSearchParams(window.location.search);
+        const returnedSession = params.get('session_id');
+        if (returnedSession) {
+            // Drop the id from the address bar so a refresh doesn't re-check it.
+            window.history.replaceState(window.history.state, '', window.location.pathname);
+            void checkReturnedCheckout(returnedSession).then((result) => {
+                if (result.status === 'paid') {
+                    toast.success('Payment received — your plan is being activated.');
+                    router.push('/dashboard?checkout=success');
+                } else if (result.status === 'processing') {
+                    toast('Payment is processing. Your plan turns on as soon as your bank confirms it.');
+                } else if (result.status === 'unfinished') {
+                    toast('Payment was not completed — you have not been charged.');
+                } else {
+                    toast.error('We could not confirm your payment yet. Check your dashboard in a minute.');
+                }
+            });
+            return;
+        }
         if (params.get('checkout') === 'cancelled') {
             toast('Checkout cancelled — you have not been charged.');
             return;
@@ -372,6 +420,18 @@ export default function PricingClient() {
 
             {/* Enterprise Modal */}
             <AnimatePresence>{enterpriseOpen && <EnterpriseModal onClose={() => setEnterpriseOpen(false)} />}</AnimatePresence>
+
+            {/* On-page Stripe checkout. Unmounts immediately on close (no exit animation):
+                Stripe allows only one embedded checkout instance at a time. */}
+            {embeddedCheckout && (
+                <EmbeddedCheckoutModal
+                    key={embeddedCheckout.clientSecret}
+                    clientSecret={embeddedCheckout.clientSecret}
+                    {...checkoutLabels(embeddedCheckout.intent)}
+                    onClose={closeEmbeddedCheckout}
+                    onComplete={completeEmbeddedCheckout}
+                />
+            )}
 
             <div className="container relative z-10 max-w-6xl mx-auto px-4 md:px-8 py-28">
                 {/* Header */}

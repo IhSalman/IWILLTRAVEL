@@ -14,8 +14,11 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                     <Link href="/admin/settings" className="text-sm font-medium text-muted-foreground hover:text-primary transition-colors">
                         AI Settings
                     </Link>
+                    <Link href="/admin/analytics" className="text-sm font-medium text-muted-foreground hover:text-primary transition-colors">
+                        Visitor Analytics
+                    </Link>
                     <Link href="/admin/usage" className="text-sm font-medium text-muted-foreground hover:text-primary transition-colors">
-                        Usage Analytics
+                        Usage &amp; Costs
                     </Link>
                     <Link href="/admin/workflows" className="text-sm font-medium text-muted-foreground hover:text-primary transition-colors">
                         Workflows

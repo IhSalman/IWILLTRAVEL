@@ -10,6 +10,9 @@ import { Badge } from '@/components/ui/badge';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Calendar } from '@/components/ui/calendar';
 import { format } from 'date-fns';
+import { FlightResults } from '@/components/travel-search/FlightResults';
+import { HotelResults } from '@/components/travel-search/HotelResults';
+import type { FlightSearchResult, HotelSearchResult } from '@/lib/travel-search/types';
 import {
     Plane, Hotel, Calendar as CalendarIcon,
     ArrowRight, Loader2, Trophy, Activity, Scan, ShieldCheck, Crosshair,
@@ -61,7 +64,7 @@ function TravelIntelligenceContent() {
     const [originCity, setOriginCity] = useState('');
     const [radarDate, setRadarDate] = useState<Date | undefined>(undefined);
     const [radarLoading, setRadarLoading] = useState(false);
-    const [radarResults, setRadarResults] = useState<{ flights?: any[]; hotels?: any[]; meta?: any } | null>(null);
+    const [radarResults, setRadarResults] = useState<{ flights: FlightSearchResult | null; hotels: HotelSearchResult | null } | null>(null);
     const [radarError, setRadarError] = useState('');
 
     useEffect(() => {
@@ -359,7 +362,7 @@ function TravelIntelligenceContent() {
                             </div>
                             <h2 className="text-3xl font-serif font-bold text-white">Flight &amp; Stay Radar</h2>
                             <p className="text-slate-400 text-sm">
-                                Compare live airfare corridors and top-value hotel options for any destination before generating your day-by-day itinerary.
+                                Real flight prices and live hotel rates for any destination, ranked for you, before you build your day-by-day itinerary.
                             </p>
                         </div>
                         {radarTarget && (
@@ -440,83 +443,51 @@ function TravelIntelligenceContent() {
                         </div>
                     ) : (
                         radarResults && (
-                            <div className="space-y-10">
-                                {radarResults.flights && radarResults.flights.length > 0 && (
+                            <div className="space-y-12">
+                                {radarResults.flights && (
                                     <div>
-                                        <h3 className="text-xl font-serif font-bold text-white mb-4 border-b border-white/[0.07] pb-3">
-                                            Identified Flight Corridors
+                                        <h3 className="text-xl font-serif font-bold text-white mb-4 border-b border-white/[0.07] pb-3 flex items-center gap-2">
+                                            <Plane className="w-5 h-5 text-sky-300" /> Flights {radarResults.flights.query.originName} → {radarResults.flights.query.destinationName}
                                         </h3>
-                                        <div className="grid gap-3">
-                                            {radarResults.flights.map((f: any, i: number) => (
-                                                <div
-                                                    key={i}
-                                                    className="apple-glass-card p-5 rounded-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
-                                                >
-                                                    <div className="flex items-center gap-3.5">
-                                                        <div className="w-11 h-11 rounded-2xl bg-white/[0.06] border border-white/[0.12] flex items-center justify-center font-semibold text-white text-sm">
-                                                            {f.airline?.charAt(0) || '✈'}
-                                                        </div>
-                                                        <div>
-                                                            <h4 className="font-semibold text-base text-white">{f.airline || 'Carrier'}</h4>
-                                                            <div className="text-xs text-slate-300 font-mono mt-0.5 flex items-center gap-2">
-                                                                <span>{f.from}</span> <ArrowRight className="w-3 h-3 text-slate-400" /> <span>{f.to}</span>
-                                                            </div>
-                                                        </div>
-                                                    </div>
-                                                    <div className="flex gap-6 text-center sm:text-right items-center">
-                                                        <div>
-                                                            <p className="text-[10px] uppercase text-slate-400 font-mono mb-0.5">Duration</p>
-                                                            <p className="text-xs font-mono text-slate-200">{f.duration || 'N/A'}</p>
-                                                        </div>
-                                                        <div>
-                                                            <p className="text-[10px] uppercase text-slate-400 font-mono mb-0.5">Stops</p>
-                                                            <p className="text-xs font-mono text-slate-200">{f.stops === 0 ? 'Non-stop' : `${f.stops} stop`}</p>
-                                                        </div>
-                                                        <div className="border-l border-white/[0.1] pl-6">
-                                                            <p className="font-serif font-bold text-2xl text-white">
-                                                                ${typeof f.price === 'number' ? f.price.toFixed(0) : f.price}
-                                                            </p>
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                            ))}
-                                        </div>
+                                        <FlightResults
+                                            options={radarResults.flights.options}
+                                            analysis={radarResults.flights.analysis}
+                                            currency={radarResults.flights.query.currency}
+                                            adults={radarResults.flights.query.adults}
+                                            compare={radarResults.flights.compare}
+                                            warnings={radarResults.flights.meta.warnings}
+                                            departDate={radarResults.flights.query.departDate}
+                                            limit={4}
+                                            showFilters={false}
+                                            seeAllHref={`/flight-search?${new URLSearchParams({
+                                                from: radarResults.flights.query.origin,
+                                                to: radarResults.flights.query.destination,
+                                                depart: radarResults.flights.query.departDate,
+                                                ...(radarResults.flights.query.returnDate ? { return: radarResults.flights.query.returnDate } : {}),
+                                            })}`}
+                                        />
                                     </div>
                                 )}
 
-                                {radarResults.hotels && radarResults.hotels.length > 0 && (
+                                {radarResults.hotels && (
                                     <div>
-                                        <h3 className="text-xl font-serif font-bold text-white mb-4 border-b border-white/[0.07] pb-3">
-                                            Curated Accommodations
+                                        <h3 className="text-xl font-serif font-bold text-white mb-4 border-b border-white/[0.07] pb-3 flex items-center gap-2">
+                                            <Hotel className="w-5 h-5 text-sky-300" /> Stays in {radarResults.hotels.query.destination} · {radarResults.hotels.query.nights} nights
                                         </h3>
-                                        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-                                            {[...radarResults.hotels]
-                                                .sort((a, b) => (a.price || 9999) - (b.price || 9999))
-                                                .map((h: any, i: number) => (
-                                                    <div key={i} className="apple-glass-card p-5 rounded-2xl flex flex-col justify-between">
-                                                        <div>
-                                                            <div className="flex justify-between items-start mb-3">
-                                                                <div className="w-9 h-9 rounded-xl bg-white/[0.06] border border-white/[0.12] flex items-center justify-center text-sky-300">
-                                                                    <Hotel className="w-4 h-4" />
-                                                                </div>
-                                                                {i === 0 && (
-                                                                    <Badge className="bg-emerald-950/50 text-emerald-200 border border-emerald-400/25 font-mono text-[10px]">
-                                                                        <Trophy className="w-3 h-3 mr-1 inline" /> Top Value
-                                                                    </Badge>
-                                                                )}
-                                                            </div>
-                                                            <h4 className="font-serif font-bold text-base text-white mb-1 truncate">{h.name}</h4>
-                                                            <p className="font-mono text-xs text-slate-400 truncate">{h.city}</p>
-                                                        </div>
-                                                        <div className="mt-6 pt-3 border-t border-white/[0.08] flex justify-between items-end">
-                                                            <span className="text-[10px] uppercase font-mono text-slate-400">Est. Nightly</span>
-                                                            <span className="font-serif font-bold text-xl text-white">
-                                                                ${h.price > 0 ? h.price.toFixed(0) : 'N/A'}
-                                                            </span>
-                                                        </div>
-                                                    </div>
-                                                ))}
-                                        </div>
+                                        <HotelResults
+                                            options={radarResults.hotels.options}
+                                            analysis={radarResults.hotels.analysis}
+                                            currency={radarResults.hotels.query.currency}
+                                            compare={radarResults.hotels.compare}
+                                            warnings={radarResults.hotels.meta.warnings}
+                                            limit={4}
+                                            showFilters={false}
+                                            seeAllHref={`/hotel-search?${new URLSearchParams({
+                                                dest: radarResults.hotels.query.destination,
+                                                in: radarResults.hotels.query.checkIn,
+                                                out: radarResults.hotels.query.checkOut,
+                                            })}`}
+                                        />
                                     </div>
                                 )}
                             </div>

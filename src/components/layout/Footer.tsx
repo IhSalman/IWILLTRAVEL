@@ -14,6 +14,8 @@ const COLUMNS = [
     {
         title: 'Tools',
         links: [
+            { href: '/flight-search', label: 'Flight search' },
+            { href: '/hotel-search', label: 'Hotel search' },
             { href: '/flights', label: 'Live flights' },
             { href: '/visa-hub', label: 'Visa hub' },
             { href: '/translate', label: 'Translate' },

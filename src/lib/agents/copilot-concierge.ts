@@ -12,13 +12,12 @@
 
 import { z } from 'zod';
 import { createAdminClient } from '@/utils/supabase/admin';
-import { generateStructuredWithRetry, logAiUsage } from '@/utils/ai-config';
+import { generateStructuredWithRetry } from '@/utils/ai-config';
 import {
-    googleTextSearch,
-    googlePlaceDetails,
     calculateTravelTime,
 } from '@/app/api/agent-itinerary/tools';
-import { getVenueHoursForWeekday, resolveTripDayDate } from '@/lib/agents/temporal-scheduler';
+import { resolveTripDayDate } from '@/lib/agents/temporal-scheduler';
+import { fenceFromItinerary, findVerifiedReplacement, tripTravelMode, verifiedActivity } from '@/lib/agents/verified-swap';
 
 const CopilotDecisionSchema = z.object({
     intent: z.enum([
@@ -126,15 +125,9 @@ RULES:
     const decisionRes = await generateStructuredWithRetry(prompt, CopilotDecisionSchema, {
         role: 'analytical',
         maxRetries: 2,
+        usage: { userId, feature: 'copilot_chat', requestData: { itineraryId } },
     });
 
-    logAiUsage({
-        userId,
-        featureType: 'copilot_chat',
-        ...decisionRes.usage,
-        model: decisionRes.model,
-        requestData: { itineraryId, intent: decisionRes.data.intent },
-    }).catch(() => {});
 
     const decision = decisionRes.data;
     const prevVersions = Array.isArray(rawContent._versions) ? rawContent._versions : [];
@@ -175,7 +168,7 @@ RULES:
                     originLng: cur.lng,
                     destinationLat: nxt.lat,
                     destinationLng: nxt.lng,
-                    travelMode: 'WALK',
+                    travelMode: tripTravelMode(itin),
                 }).catch(() => null);
                 if (route) {
                     cur.transitToNextMinutes = route.minutes;
@@ -187,27 +180,18 @@ RULES:
     };
 
     if (decision.intent === 'SWAP_ACTIVITY' || decision.intent === 'ADD_ACTIVITY') {
-        const queryText = `${decision.searchQuery || 'top local experience'} in ${targetDayObj.areaFocus || city}`;
-        const candidates = (await googleTextSearch(queryText).catch(() => null)) || [];
-        const truthPool: any[] = itin.blackboardState?.truthPool || [];
-        const combinedPool = [...candidates, ...truthPool];
+        // Only places inside the trip's destination, near this day's stops, verified by place ID.
+        const found = await findVerifiedReplacement({
+            itin,
+            dayIdx: effectiveDayIdx,
+            weekday,
+            query: decision.searchQuery || 'top local sights',
+            usedNames,
+        });
 
-        let verifiedDetail: any = null;
-        let chosenCandidate: any = null;
-
-        for (const cand of combinedPool) {
-            if (!cand?.name || usedNames.has(String(cand.name).toLowerCase())) continue;
-            const detail = await googlePlaceDetails(cand.name, targetDayObj.areaFocus || city, cand.placeId).catch(() => null);
-            const hrs = getVenueHoursForWeekday(detail?.openingHours, weekday);
-            if (hrs?.isClosed) continue;
-            verifiedDetail = detail;
-            chosenCandidate = cand;
-            break;
-        }
-
-        if (!chosenCandidate) {
+        if (!found) {
             return {
-                reply: `I checked Google Places for "${decision.searchQuery || 'alternatives'}" open on ${weekday}, but couldn't verify an open venue right now. Your schedule remains unchanged.`,
+                reply: `I searched Google Maps near Day ${targetDayObj.day}'s stops for "${decision.searchQuery || 'alternatives'}" open on ${weekday}, but couldn't verify a suitable place. Your schedule is unchanged.`,
                 mutated: false,
                 intent: decision.intent,
                 itinerary: itin,
@@ -215,7 +199,6 @@ RULES:
             };
         }
 
-        const placeTitle = verifiedDetail?.name || chosenCandidate.name;
         const activities = [...(targetDayObj.activities || [])];
 
         let replaceIdx = -1;
@@ -235,48 +218,28 @@ RULES:
             decision.preferredTimeWindow ||
             (replaceIdx !== -1 ? activities[replaceIdx]?.time : '04:30 PM - 06:00 PM');
 
-        const groundedActivity = {
+        const groundedActivity = verifiedActivity(found, {
             time: baseSlotTime,
-            title: placeTitle,
-            description:
-                verifiedDetail?.summary ||
-                `API-verified stop in ${targetDayObj.areaFocus || city} (${verifiedDetail?.rating || chosenCandidate.rating || 4.4}★).`,
-            highlights: verifiedDetail?.types?.length
-                ? [`Verified category: ${verifiedDetail.types.slice(0, 3).join(', ')}`]
-                : ['Google Places verified location'],
-            photoUrl: verifiedDetail?.photoUrl || null,
-            editorialSummary: verifiedDetail?.summary || '',
-            duration: '1.5–2 hours',
-            cost: 'Varies',
-            tip: `Added via DGIS Co-Pilot · Open hours verified for ${weekday}.`,
-            rating: verifiedDetail?.rating || chosenCandidate.rating || 4.4,
-            totalRatings: verifiedDetail?.totalRatings || chosenCandidate.totalRatings || 100,
-            address: verifiedDetail?.address || chosenCandidate.address || city,
-            openingHours: verifiedDetail?.openingHours || [],
-            openingHoursVerified: true,
-            scheduleAdjustmentNote:
+            weekday,
+            fence: fenceFromItinerary(itin),
+            note:
                 decision.intent === 'SWAP_ACTIVITY' && replaceIdx !== -1
                     ? `Swapped in for "${activities[replaceIdx].title}" via Trip Co-Pilot.`
                     : 'Added via Trip Co-Pilot.',
-            source: 'Google Maps (Co-Pilot Verified)',
-            transportNote: 'Walking / local transit recalculated.',
-            bookingUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-                placeTitle + ' ' + city
-            )}`,
-            lat: verifiedDetail?.lat ?? chosenCandidate.lat,
-            lng: verifiedDetail?.lng ?? chosenCandidate.lng,
-            airQuality: verifiedDetail?.airQuality || null,
-        };
+        });
+        const placeTitle = groundedActivity.title;
+        const ratingText = groundedActivity.rating ? `${groundedActivity.rating}★, ` : '';
+        const openText = groundedActivity.openingHoursVerified ? `open on ${weekday}` : 'check opening hours';
 
         if (decision.intent === 'SWAP_ACTIVITY' && replaceIdx !== -1) {
             const oldTitle = activities[replaceIdx].title;
             activities[replaceIdx] = groundedActivity;
             changeSummary = `Day ${targetDayObj.day}: Swapped "${oldTitle}" → "${placeTitle}"`;
-            finalReply = `Done! I swapped **${oldTitle}** on Day ${targetDayObj.day} with **${placeTitle}** (${groundedActivity.rating}★, verified open on ${weekday} at ${groundedActivity.address}) and updated your walking routes.`;
+            finalReply = `Done! I swapped **${oldTitle}** on Day ${targetDayObj.day} with **${placeTitle}** (${ratingText}${openText}, ${groundedActivity.address}) and updated the travel times.`;
         } else {
             activities.push(groundedActivity);
             changeSummary = `Day ${targetDayObj.day}: Added "${placeTitle}" (${baseSlotTime})`;
-            finalReply = `Added **${placeTitle}** (${groundedActivity.rating}★, verified at ${groundedActivity.address}) to Day ${targetDayObj.day} at ${baseSlotTime}.`;
+            finalReply = `Added **${placeTitle}** (${ratingText}${openText}, ${groundedActivity.address}) to Day ${targetDayObj.day} at ${baseSlotTime}.`;
         }
 
         await recomputeDayTransit(activities);

@@ -24,6 +24,8 @@ import ItineraryTabs from '@/components/itinerary/ItineraryTabs';
 import LiveTripCommandBar from '@/components/itinerary/LiveTripCommandBar';
 import TripCopilotDrawer from '@/components/itinerary/TripCopilotDrawer';
 import { TripBuildProgress } from '@/components/plan-trip/TripBuildProgress';
+import { DestinationAutocomplete, type DestinationSuggestion } from '@/components/trip/DestinationAutocomplete';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import type { PlaceResearch } from '@/app/api/research-place/route';
 import type { AgentLog } from '@/app/api/agent-itinerary/types';
 
@@ -223,6 +225,13 @@ function PlanTripContent() {
 
     // Form State with Smart Pre-Selected Defaults (Zero mandatory clicking through 8 screens)
     const [destination, setDestination] = useState('');
+    // Exact Google place picked from autocomplete; typing clears it.
+    const [destinationPlaceId, setDestinationPlaceId] = useState<string | null>(null);
+    const [destinationChoice, setDestinationChoice] = useState<{ query: string; candidates: DestinationSuggestion[] } | null>(null);
+    const setDestinationText = (text: string) => {
+        setDestination(text);
+        setDestinationPlaceId(null);
+    };
     const [dateRange, setDateRange] = useState<DateRange | undefined>(() => {
         const start = addDays(new Date(), 14);
         return { from: start, to: addDays(start, 4) }; // Default 5 Days
@@ -231,6 +240,7 @@ function PlanTripContent() {
     const [budget, setBudget] = useState('Mid-range');
     const [pace, setPace] = useState('Moderate');
     const [transportation, setTransportation] = useState('Public Transit');
+    const [dietary, setDietary] = useState<'none' | 'halal' | 'vegetarian' | 'vegan'>('none');
     const [interests, setInterests] = useState<string[]>(['Culture', 'Food']);
     const [includeFlights, setIncludeFlights] = useState(false);
     const [includeHotels, setIncludeHotels] = useState(false);
@@ -266,7 +276,7 @@ function PlanTripContent() {
 
         if (paramDest && paramDest.trim()) {
             const cleanDest = paramDest.trim();
-            setDestination(cleanDest);
+            setDestinationText(cleanDest);
             const smart = getSmartDestinationDefaults(cleanDest);
             setTransportation(smart.transportation);
             setInterests(smart.interests);
@@ -325,7 +335,7 @@ function PlanTripContent() {
     };
 
     const handleSelectDestinationPill = (city: string) => {
-        setDestination(city);
+        setDestinationText(city);
         const smart = getSmartDestinationDefaults(city);
         setTransportation(smart.transportation);
         setInterests(smart.interests);
@@ -365,7 +375,7 @@ function PlanTripContent() {
             const nextTransport = reverseTransportMap[p.transport] || 'Public Transit';
             const nextInterests = Array.isArray(p.interests) && p.interests.length > 0 ? p.interests : ['Culture', 'Food'];
 
-            setDestination(parsedDest);
+            setDestinationText(parsedDest);
             setDateRange(nextDateRange);
             setCompanions(nextCompanions);
             setBudget(nextBudget);
@@ -383,6 +393,7 @@ function PlanTripContent() {
             // Immediately launch generation with the parsed overrides
             await generateItinerary({
                 destination: parsedDest,
+                destinationPlaceId: null,
                 dateRange: nextDateRange,
                 companions: nextCompanions,
                 budget: nextBudget,
@@ -405,6 +416,7 @@ function PlanTripContent() {
     // ── Generate Itinerary via 8-Agent SSE Stream ─────────────────────────────
     const generateItinerary = async (overrides?: {
         destination?: string;
+        destinationPlaceId?: string | null;
         dateRange?: DateRange;
         companions?: string;
         budget?: string;
@@ -418,6 +430,7 @@ function PlanTripContent() {
         currency?: string;
     }) => {
         const effDest = (overrides?.destination ?? destination).trim();
+        const effPlaceId = overrides?.destinationPlaceId !== undefined ? overrides.destinationPlaceId : destinationPlaceId;
         const effRange = overrides?.dateRange ?? dateRange;
         const effCompanions = overrides?.companions ?? companions;
         const effBudget = overrides?.budget ?? budget;
@@ -466,6 +479,8 @@ function PlanTripContent() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     destination: effDest,
+                    destinationPlaceId: effPlaceId || undefined,
+                    dietary,
                     days: effDays,
                     startDate: startDateStr,
                     endDate: endDateStr,
@@ -488,6 +503,19 @@ function PlanTripContent() {
 
             if (!response.ok) {
                 const errData = await response.json().catch(() => ({}));
+                if (response.status === 409 && errData.needsDestinationChoice) {
+                    // Ambiguous name (e.g. Valencia): let the traveller pick the exact place.
+                    setLoadingStage(null);
+                    setStep(1);
+                    setDestinationChoice({ query: errData.query, candidates: errData.candidates || [] });
+                    return;
+                }
+                if (response.status === 422) {
+                    toast.error(errData.error || 'We could not find that destination. Please pick one from the suggestions.');
+                    setLoadingStage(null);
+                    setStep(1);
+                    return;
+                }
                 if (response.status === 401) {
                     toast.error('Your session expired. Please sign in again.');
                     setStep(1);
@@ -528,16 +556,16 @@ function PlanTripContent() {
                                 );
                                 return [...filtered, data];
                             });
-                            if (data.agent === 'Agent 1: Discovery' || data.agent === 'Agent 2: Planning') {
+                            if (data.agent === 'Agent 0: Destination' || data.agent === 'Agent 1: Discovery' || data.agent === 'Agent 2: Planning') {
                                 setLoadingStage('planning');
                             } else if (data.agent === 'Agent 3: Research' || data.agent === 'Agent 4: Logic Checker') {
                                 setLoadingStage('researching');
-                            } else if (data.agent === 'Agent 5: Experience') {
+                            } else if (data.agent === 'Agent 5: Meals') {
                                 setLoadingStage('enriching');
                             } else if (data.agent === 'Agent 6: Logistics' || data.agent === 'Agent 7: Sustainability') {
                                 setLoadingStage('optimizing');
-                            } else if (data.agent === 'Agent 8: Composer') {
-                                setLoadingStage(data.status === 'success' ? null : 'composing');
+                            } else if (data.agent === 'Agent 8: Composer' || data.agent === 'Agent 9: Verifier') {
+                                setLoadingStage(data.agent === 'Agent 9: Verifier' && data.status === 'success' ? null : 'composing');
                             }
                         } else if (event === 'skeleton') {
                             if (Array.isArray(data?.plan)) {
@@ -685,6 +713,39 @@ function PlanTripContent() {
         <div className="relative min-h-screen bg-background py-10 md:py-16 font-body text-slate-100 overflow-x-clip">
             {/* Soft sunrise glow */}
             <div className="absolute -top-40 left-1/2 -translate-x-1/2 w-[900px] h-[420px] rounded-full bg-sunrise-300/[0.06] blur-[120px] pointer-events-none" />
+
+            {/* "Did you mean…?" — the typed name matches places in different countries/regions */}
+            <Dialog open={!!destinationChoice} onOpenChange={(o) => !o && setDestinationChoice(null)}>
+                <DialogContent className="bg-[#0f1115] border-white/10 text-slate-100 max-w-md">
+                    <DialogHeader>
+                        <DialogTitle>Which {destinationChoice?.query} do you mean?</DialogTitle>
+                        <DialogDescription className="text-slate-400">
+                            Several places share this name. Pick one so every stop is in the right place.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <div className="grid gap-2">
+                        {destinationChoice?.candidates.map((c) => (
+                            <button
+                                key={c.placeId}
+                                type="button"
+                                onClick={() => {
+                                    setDestinationChoice(null);
+                                    setDestination(c.label);
+                                    setDestinationPlaceId(c.placeId);
+                                    void generateItinerary({ destination: c.label, destinationPlaceId: c.placeId });
+                                }}
+                                className="flex items-center gap-3 rounded-xl border border-white/10 px-4 py-3 text-left hover:bg-white/[0.05] focus:outline-none focus-visible:ring-1 focus-visible:ring-sky-400/50"
+                            >
+                                <MapPin className="h-4 w-4 shrink-0 text-sky-300" />
+                                <span>
+                                    <span className="block text-sm font-medium">{c.mainText}</span>
+                                    <span className="block text-xs text-slate-400">{c.secondaryText}</span>
+                                </span>
+                            </button>
+                        ))}
+                    </div>
+                </DialogContent>
+            </Dialog>
 
             {/* Gate Modal */}
             {showGate && (
@@ -881,21 +942,19 @@ function PlanTripContent() {
                                         </p>
                                     </div>
 
-                                    <div className="relative max-w-xl mx-auto">
-                                        <MapPin className="w-5 h-5 text-sky-300 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
-                                        <Input
-                                            value={destination}
-                                            onChange={(e) => setDestination(e.target.value)}
-                                            placeholder="Enter any city, island, or country (e.g. Tokyo, Japan)"
-                                            autoFocus
-                                            className="text-base sm:text-lg py-6 pl-12 pr-5 border-white/15 bg-[#0b0c0f]/75 text-white placeholder:text-slate-500 focus-visible:ring-1 focus-visible:ring-sky-400/50 rounded-2xl shadow-inner"
-                                            onKeyDown={(e) => {
-                                                if (e.key === 'Enter' && destination.trim()) {
-                                                    generateItinerary();
-                                                }
-                                            }}
-                                        />
-                                    </div>
+                                    <DestinationAutocomplete
+                                        className="max-w-xl mx-auto"
+                                        value={destination}
+                                        placeId={destinationPlaceId}
+                                        onTextChange={setDestinationText}
+                                        onPick={(picked) => {
+                                            setDestination(picked.label);
+                                            setDestinationPlaceId(picked.placeId);
+                                        }}
+                                        onSubmit={() => generateItinerary()}
+                                        placeholder="Search a city, island, region or country"
+                                        autoFocus
+                                    />
 
                                     {/* Popular 1-Click Destination Chips */}
                                     <div className="flex flex-wrap justify-center gap-2 pt-1">
@@ -1169,6 +1228,38 @@ function PlanTripContent() {
                                                 );
                                             })}
                                         </div>
+                                    </div>
+
+                                    {/* Dietary needs: restaurants are filtered to match */}
+                                    <div className="rounded-2xl p-4 bg-[#0b0c0f]/60 border border-white/[0.08] space-y-3">
+                                        <p className="text-sm text-slate-200">Food preferences</p>
+                                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2" role="radiogroup" aria-label="Dietary preference">
+                                            {([
+                                                ['none', 'No preference'],
+                                                ['halal', 'Halal'],
+                                                ['vegetarian', 'Vegetarian'],
+                                                ['vegan', 'Vegan'],
+                                            ] as const).map(([id, label]) => (
+                                                <button
+                                                    key={id}
+                                                    type="button"
+                                                    role="radio"
+                                                    aria-checked={dietary === id}
+                                                    onClick={() => setDietary(id)}
+                                                    className={cn(
+                                                        'p-2.5 rounded-xl text-xs font-semibold border transition-all',
+                                                        dietary === id
+                                                            ? 'border-orange-300/50 bg-orange-500/15 text-white'
+                                                            : 'border-white/[0.08] bg-white/[0.02] text-slate-300 hover:border-white/20'
+                                                    )}
+                                                >
+                                                    {label}
+                                                </button>
+                                            ))}
+                                        </div>
+                                        {dietary === 'halal' && (
+                                            <p className="text-[11px] text-slate-400">Halal places are found by name and category on Google Maps, so please confirm with the restaurant.</p>
+                                        )}
                                     </div>
 
                                     {/* Bento 4: Interests & Live Flights/Hotels */}

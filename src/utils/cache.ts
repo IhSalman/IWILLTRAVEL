@@ -1,4 +1,5 @@
 import { createAdminClient } from '@/utils/supabase/admin';
+import { logApiCall } from '@/lib/usage/api-usage';
 
 const IS_DEV = process.env.NODE_ENV === 'development';
 
@@ -60,12 +61,24 @@ const inFlight = new Map<string, Promise<unknown>>();
  * - Concurrent identical requests in the same instance share one fetch.
  * Empty results (null / []) are not cached so a transient failure is retried next time.
  */
-export async function cached<T>(key: string, maxAgeMs: number, fetcher: () => Promise<T>): Promise<T> {
+export async function cached<T>(
+    key: string,
+    maxAgeMs: number,
+    fetcher: () => Promise<T>,
+    /** Paid API behind this cache: logs a cache hit (= money saved) to api_usage_logs. */
+    meta?: { provider: string; endpoint: string },
+): Promise<T> {
     const hit = await getFreshCache<T>(key, maxAgeMs);
-    if (hit !== null && hit !== undefined) return hit;
+    if (hit !== null && hit !== undefined) {
+        if (meta) logApiCall({ ...meta, cacheHit: true });
+        return hit;
+    }
 
     const pending = inFlight.get(key) as Promise<T> | undefined;
-    if (pending) return pending;
+    if (pending) {
+        if (meta) logApiCall({ ...meta, cacheHit: true });
+        return pending;
+    }
 
     const run = (async () => {
         const value = await fetcher();

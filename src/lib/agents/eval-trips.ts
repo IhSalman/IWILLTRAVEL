@@ -8,7 +8,11 @@ import type { AgentInput } from '@/app/api/agent-itinerary/types';
 export interface EvalTrip {
     key: string;
     input: Omit<AgentInput, 'startDate' | 'endDate'>;
+    /** The country the destination must resolve to (catches "Valencia" → Venezuela). */
+    expectCountry?: string;
 }
+
+const base = { budget: 'moderate', travelStyle: 'balanced', travelerType: 'couple', includeFlights: false, includeHotels: false, currency: 'EUR' } as const;
 
 export const EVAL_TRIPS: EvalTrip[] = [
     {
@@ -51,6 +55,13 @@ export const EVAL_TRIPS: EvalTrip[] = [
             includeFlights: false, includeHotels: false, currency: 'EUR',
         },
     },
+    // Ambiguous names and regions: every stop must stay in the right country and area.
+    { key: 'valencia-bare-name', expectCountry: 'ES', input: { ...base, destination: 'Valencia', days: 2, interests: ['history', 'food'], transport: 'walking' } },
+    { key: 'cordoba-argentina', expectCountry: 'AR', input: { ...base, destination: 'Córdoba, Argentina', days: 2, interests: ['history'], transport: 'public' } },
+    { key: 'san-jose-costa-rica', expectCountry: 'CR', input: { ...base, destination: 'San José, Costa Rica', days: 2, interests: ['culture'], transport: 'public' } },
+    { key: 'portland-maine', expectCountry: 'US', input: { ...base, destination: 'Portland, Maine', days: 2, interests: ['food', 'nature'], transport: 'rental' } },
+    { key: 'bali-5d-region', expectCountry: 'ID', input: { ...base, destination: 'Bali, Indonesia', days: 5, interests: ['nature', 'culture'], transport: 'rental' } },
+    { key: 'japan-7d-country', expectCountry: 'JP', input: { ...base, destination: 'Japan', days: 7, interests: ['temples', 'food'], transport: 'public', dietary: 'vegetarian' } },
 ];
 
 /** Start dates 30 days out (Monday-aligned) so opening-hours checks use stable weekdays. */

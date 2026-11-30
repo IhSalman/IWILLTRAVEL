@@ -67,23 +67,27 @@ export function centroidOf(points: LatLng[]): LatLng | null {
 }
 
 /**
- * Drop venues far from the pool's median centre (search noise such as a
- * same-named place in another city). Venues without coordinates are kept out
- * of clustering but remain usable elsewhere.
+ * Drop venues far from the destination centre (or, when none is given, the
+ * pool's median centre). Venues without coordinates never reach clustering.
  */
-export function filterOutliers<T extends GeoVenue>(venues: T[], maxKm = 60): (T & LatLng)[] {
+export function filterOutliers<T extends GeoVenue>(venues: T[], maxKm = 60, center?: LatLng | null): (T & LatLng)[] {
     const located = venues.filter(hasCoords) as (T & LatLng)[];
-    if (located.length < 3) return located;
-    const center = { lat: median(located.map(v => v.lat)), lng: median(located.map(v => v.lng)) };
-    return located.filter(v => haversineKm(center, v) <= maxKm);
+    if (!center && located.length < 3) return located;
+    const c = center ?? { lat: median(located.map(v => v.lat)), lng: median(located.map(v => v.lng)) };
+    return located.filter(v => haversineKm(c, v) <= maxKm);
 }
 
 /**
  * K-means with deterministic farthest-point seeding (starting from the most
  * popular venue), so the same pool always yields the same areas.
  */
-export function clusterVenues(venues: GeoVenue[], k: number, iterations = 20): VenueCluster[] {
-    const pts = filterOutliers(venues);
+export function clusterVenues(
+    venues: GeoVenue[],
+    k: number,
+    iterations = 20,
+    fence?: { center: LatLng; maxKm: number } | null,
+): VenueCluster[] {
+    const pts = fence ? filterOutliers(venues, fence.maxKm, fence.center) : filterOutliers(venues);
     if (!pts.length || k < 1) return [];
     const kk = Math.min(k, pts.length);
 

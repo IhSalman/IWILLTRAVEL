@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
-import { streamContent, logAiUsage } from '@/utils/ai-config';
+import { streamContent } from '@/utils/ai-config';
 
 const MAX_MESSAGES = 50;
 const MAX_MESSAGE_LENGTH = 2_000;
@@ -86,14 +86,15 @@ When ready (destination, duration, budget, traveller type, interests gathered or
 Only output the JSON after explicit confirmation.`;
 
         // Use universal streaming utility
-        const { stream: aiStream, model: finalModel, getUsage } = await streamContent(
+        const { stream: aiStream } = await streamContent(
             messages.map((m: any) => ({ 
                 role: m.role === 'assistant' ? 'assistant' : 'user', 
                 content: String(m.content) 
             })),
             { 
                 systemInstruction: systemPrompt,
-                role: 'creative'
+                role: 'creative',
+                usage: { userId: user?.id, feature: 'chat' },
             }
         );
 
@@ -115,17 +116,6 @@ Only output the JSON after explicit confirmation.`;
                         }
                     }
                     controller.close();
-
-                    // Log usage after stream completes
-                    const usage = await getUsage();
-                    logAiUsage({
-                        userId: user!.id,
-                        featureType: 'chat',
-                        inputTokens: usage.inputTokens,
-                        outputTokens: usage.outputTokens,
-                        totalTokens: usage.totalTokens,
-                        model: finalModel,
-                    }).catch(() => {});
                 } catch (err) {
                     console.error('Stream error:', err);
                     controller.close();

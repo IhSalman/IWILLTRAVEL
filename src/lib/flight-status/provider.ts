@@ -26,7 +26,7 @@ export function flightStatusEnabled(): boolean {
 export async function fetchFlightStatus(flightNumber: string, dateLocal: string, maxAgeMs = 4 * 60_000): Promise<FlightSnapshot[]> {
     const p = getFlightStatusProvider();
     if (!p) return [];
-    return cached(`fs:${p.name}:${flightNumber}:${dateLocal}`, maxAgeMs, () => p.getFlight(flightNumber, dateLocal));
+    return cached(`fs:${p.name}:${flightNumber}:${dateLocal}`, maxAgeMs, () => p.getFlight(flightNumber, dateLocal), { provider: p.name, endpoint: 'flight' });
 }
 
 /**
@@ -40,5 +40,5 @@ export async function fetchAirportBoard(iata: string, offsetMinutes = -120, dura
         const b = await p.getAirportBoard(iata, offsetMinutes, durationMinutes);
         // cached() skips null, so an empty board is retried next time instead of being cached.
         return b.departures.length + b.arrivals.length > 0 ? b : null;
-    });
+    }, { provider: p.name, endpoint: 'airportBoard' });
 }

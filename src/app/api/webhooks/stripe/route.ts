@@ -14,6 +14,7 @@ import { getStripe, findCreditPack } from '@/utils/stripe';
 import { addCredits } from '@/utils/usage';
 import { createAdminClient } from '@/utils/supabase/admin';
 import type { PlanType } from '@/utils/plan-limits';
+import { trackEvent } from '@/lib/analytics/track-event';
 
 export const runtime = 'nodejs';
 
@@ -79,6 +80,7 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
         }
 
         await addCredits(userId, pack.credits);
+        await trackEvent('payment_completed', { kind: 'credits', pack: pack.name, amountEur: pack.priceEur }, { userId });
         await createAdminClient().from('ai_usage_logs').insert({
             user_id: userId,
             feature_type: 'credit_purchase',
@@ -93,6 +95,12 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
         const subId = typeof session.subscription === 'string' ? session.subscription : session.subscription.id;
         const subscription = await getStripe().subscriptions.retrieve(subId);
         await syncSubscription(subscription, userId);
+        await trackEvent('payment_completed', {
+            kind: 'subscription',
+            plan: subscription.metadata?.plan,
+            billing: subscription.metadata?.billing,
+            amountEur: (session.amount_total ?? 0) / 100,
+        }, { userId });
     }
 }
 

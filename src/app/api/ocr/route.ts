@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { requireAuth } from '@/utils/auth';
-import { generateContent, logAiUsage } from '@/utils/ai-config';
+import { generateContent } from '@/utils/ai-config';
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const MAX_BASE64_LENGTH = 14_000_000;
@@ -38,17 +38,12 @@ TRANSLATED TEXT:
 [translation to ${safeTargetLang}]
 If no text is found, respond with "No text detected in image."`;
 
-        const { text, usage, model } = await generateContent(prompt, {
+        const { text } = await generateContent(prompt, {
             role: 'analytical',
-            image: { mimeType: safeMimeType, data: imageBase64 }
+            image: { mimeType: safeMimeType, data: imageBase64 },
+            usage: { userId: authResult.user.id, feature: 'ocr' },
         });
 
-        logAiUsage({
-            userId: authResult.user.id,
-            featureType: 'ocr',
-            ...usage,
-            model,
-        }).catch(() => {});
 
         return NextResponse.json({ result: text });
     } catch (error) {

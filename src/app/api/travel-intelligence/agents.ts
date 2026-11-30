@@ -79,7 +79,7 @@ Guidelines:
 - Content MUST be original, highly informative, and directly answer user search intents.`;
 
     try {
-        const { text } = await generateContent(prompt);
+        const { text } = await generateContent(prompt, { usage: { feature: 'blog-generate' } });
         const blogData = safeJsonParse(text);
         console.log(`[Blog Agent] Successfully generated blog: ${blogData.title}`);
         return blogData;
@@ -104,7 +104,7 @@ Return ONLY JSON:
 }`;
 
     try {
-        const { text } = await generateContent(prompt);
+        const { text } = await generateContent(prompt, { usage: { feature: 'blog-trending-topic' } });
         return safeJsonParse(text);
     } catch (error) {
         return { topic: 'The Best Hidden Gems of Europe', category: 'country' };
@@ -139,7 +139,7 @@ Rules: trending=4 items, news=3 items, insights=3 items, flightDeals=3 items, hi
 budget must be Low/Medium/High. impact must be Good/Warning. severity must be Low/Medium/High.
 Make data highly realistic and seasonally appropriate for ${currentDate}. Return ONLY the JSON object, no markdown.`
 
-        const { text } = await generateContent(prompt);
+        const { text } = await generateContent(prompt, { usage: { feature: 'travel-intelligence' } });
         const parsed = safeJsonParse(text);
         
         // Basic validation of keys
@@ -189,7 +189,7 @@ Return ONLY valid JSON matching exactly this schema:
 }`;
 
     try {
-        const { text } = await generateContent(prompt);
+        const { text } = await generateContent(prompt, { usage: { feature: 'travel-recommendation' } });
         return safeJsonParse(text);
     } catch (error: any) {
         console.error('[Recommendation Agent] Error:', error.message);

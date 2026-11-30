@@ -1,22 +1,25 @@
 /**
  * Agent 3: Research Agent
- * Fetches real flights (Duffel -> Amadeus -> Estimate fallback),
- * real hotels (Amadeus -> Estimate fallback), live weather, currency rates,
- * and verified Google Places metadata + Air Quality (Thesis Section 3.4.3 & 4.6).
+ * Real flights (Aviasales recent prices + optional Duffel live fares) and real hotels
+ * (LiteAPI live rates) via src/lib/travel-search, with labelled estimates only when
+ * no provider returns anything. Also live weather, currency rates, and verified
+ * Google Places metadata + Air Quality (Thesis Section 3.4.3 & 4.6).
  */
 
 import {
     googlePlaceDetails,
-    resolveIATACode,
-    amadeus,
-    duffelSearchFlights,
     openWeatherForecast,
     getCurrencyRates,
     googleGeocode,
 } from '../tools';
 import type { AgentInput, PlanResult, ResearchResult, Flight, Hotel, PlaceDetail } from '../types';
+import { searchFlights, resolveAirport } from '@/lib/travel-search/flights';
+import { searchHotels } from '@/lib/travel-search/hotels';
+import { flightOptionToLegacy, hotelOptionToLegacy } from '@/lib/travel-search/legacy';
+import { aviasalesSearchUrl, bookingSearchUrl, agodaSearchUrl } from '@/lib/travel-search/affiliate';
+import { goLink } from '@/lib/travel-search/go-link';
 
-// ─── Pricing & Deep-Link Helpers (Fallback when live inventory unavailable) ──
+// ─── Estimates (only when no provider returns real results) ─────────────────
 
 function estimateFlightPrices(budget: string): [number, number, number] {
     const bands: Record<string, [number, number, number]> = {
@@ -50,12 +53,23 @@ export function buildFlightLinks(origin: string, destination: string, dep: strin
 }
 
 export function buildHotelLinks(destination: string, checkIn: string, checkOut: string) {
+    const stay = { query: destination, checkIn, checkOut, adults: 2 };
     return {
-        bookingCom: `https://www.booking.com/searchresults.html?ss=${encodeURIComponent(destination)}&checkin=${checkIn}&checkout=${checkOut}&group_adults=1`,
-        agoda: `https://www.agoda.com/search?city=${encodeURIComponent(destination)}&checkIn=${checkIn}&checkOut=${checkOut}`,
+        bookingCom: goLink(bookingSearchUrl(stay), 'trip-hotels'),
+        agoda: goLink(agodaSearchUrl(stay), 'trip-hotels'),
         hotelscom: `https://www.hotels.com/search.do?q-destination=${encodeURIComponent(destination)}&q-check-in=${checkIn}&q-check-out=${checkOut}`,
         tripadvisor: `https://www.tripadvisor.com/Search?searchAll=true&q=${encodeURIComponent(destination)}+hotels`,
     };
+}
+
+/** Affiliate Aviasales search for the route when both ends resolve to airports, else Google Flights. */
+function flightSearchLink(origin: string, destination: string, dep: string, ret?: string): string {
+    const o = resolveAirport(origin);
+    const d = resolveAirport(destination);
+    if (o && d) {
+        return goLink(aviasalesSearchUrl({ origin: o.code, destination: d.code, departDate: dep, returnDate: ret || null, adults: 1 }), 'trip-flights');
+    }
+    return buildFlightLinks(origin, destination, dep, ret).googleFlights;
 }
 
 export function generateSmartFlights(params: {
@@ -68,47 +82,12 @@ export function generateSmartFlights(params: {
     const { origin, destination, departureDate, returnDate, budget } = params;
     const [bp, vp, pp] = estimateFlightPrices(budget);
     const links = buildFlightLinks(origin, destination, departureDate, returnDate);
+    const bookingUrl = flightSearchLink(origin, destination, departureDate, returnDate);
+    const base = { from: origin, to: destination, date: departureDate, source: 'Market Estimate', isEstimate: true, bookingUrl, comparisonLinks: links };
     return [
-        {
-            id: `est_flt_budget_${departureDate}`,
-            from: origin,
-            to: destination,
-            price: bp,
-            date: departureDate,
-            airline: 'Economy fare (estimate)',
-            source: 'Market Estimate',
-            isEstimate: true,
-            tier: 'budget',
-            bookingUrl: links.googleFlights,
-            comparisonLinks: links,
-        },
-        {
-            id: `est_flt_value_${departureDate}`,
-            from: origin,
-            to: destination,
-            price: vp,
-            date: departureDate,
-            airline: 'Best-value fare (estimate)',
-            source: 'Market Estimate',
-            isEstimate: true,
-            tier: 'value',
-            bookingUrl: links.skyscanner,
-            comparisonLinks: links,
-        },
-        {
-            id: `est_flt_prem_${departureDate}`,
-            from: origin,
-            to: destination,
-            price: pp,
-            date: departureDate,
-            airline: 'Business fare (estimate)',
-            cabin: 'Business Class',
-            source: 'Market Estimate',
-            isEstimate: true,
-            tier: 'premium',
-            bookingUrl: links.kayak,
-            comparisonLinks: links,
-        },
+        { ...base, id: `est_flt_budget_${departureDate}`, price: bp, airline: 'Economy fare (estimate)', tier: 'budget' },
+        { ...base, id: `est_flt_value_${departureDate}`, price: vp, airline: 'Best-value fare (estimate)', tier: 'value' },
+        { ...base, id: `est_flt_prem_${departureDate}`, price: pp, airline: 'Business fare (estimate)', cabin: 'Business Class', tier: 'premium' },
     ];
 }
 
@@ -123,52 +102,15 @@ export function generateSmartHotels(params: {
     const [bp, mp, lp] = estimateHotelPrices(budget);
     const links = buildHotelLinks(destination, checkIn, checkOut);
     const city = destination.split(',')[0].trim();
+    const base = { city, roomType: 'Typical double room, per night (estimate)', source: 'Market Estimate', isEstimate: true, bookingUrl: links.bookingCom, comparisonLinks: links };
     return [
-        {
-            id: `est_htl_budget_${city.toLowerCase()}`,
-            city,
-            name: `Budget stays in ${city}`,
-            price: bp,
-            roomType: 'Typical double room, per night (estimate)',
-            source: 'Market Estimate',
-            isEstimate: true,
-            tier: 'budget',
-            tag: 'cheapest',
-            bookingUrl: links.bookingCom,
-            comparisonLinks: links,
-        },
-        {
-            id: `est_htl_mid_${city.toLowerCase()}`,
-            city,
-            name: `Mid-range hotels in ${city}`,
-            price: mp,
-            roomType: 'Typical double room, per night (estimate)',
-            source: 'Market Estimate',
-            isEstimate: true,
-            tier: 'mid-range',
-            tag: 'best-value',
-            bookingUrl: links.bookingCom,
-            comparisonLinks: links,
-        },
-        {
-            id: `est_htl_lux_${city.toLowerCase()}`,
-            city,
-            name: `Luxury hotels in ${city}`,
-            price: lp,
-            roomType: 'Typical double room, per night (estimate)',
-            source: 'Market Estimate',
-            isEstimate: true,
-            tier: 'luxury',
-            tag: 'best-rated',
-            bookingUrl: links.agoda,
-            comparisonLinks: links,
-        },
+        { ...base, id: `est_htl_budget_${city.toLowerCase()}`, name: `Budget stays in ${city}`, price: bp, tier: 'budget', tag: 'cheapest' },
+        { ...base, id: `est_htl_mid_${city.toLowerCase()}`, name: `Mid-range hotels in ${city}`, price: mp, tier: 'mid-range', tag: 'best-value' },
+        { ...base, id: `est_htl_lux_${city.toLowerCase()}`, name: `Luxury hotels in ${city}`, price: lp, tier: 'luxury', tag: 'best-rated', bookingUrl: links.agoda },
     ];
 }
 
-/**
- * Tiered Live Flight Procurement: Duffel -> Amadeus -> Market Estimate Fallback.
- */
+/** Real flights from the search engine; labelled estimates only when nothing comes back. */
 export async function procureFlights(params: {
     originCity: string;
     destinationCity: string;
@@ -179,88 +121,24 @@ export async function procureFlights(params: {
     currency?: string;
 }): Promise<Flight[]> {
     const { originCity, destinationCity, departureDate, returnDate, adults = 1, budget = 'moderate', currency = 'USD' } = params;
-    const links = buildFlightLinks(originCity, destinationCity, departureDate, returnDate);
-
     try {
-        const [originCode, destCode] = await Promise.all([
-            originCity.length === 3 ? Promise.resolve(originCity.toUpperCase()) : resolveIATACode(originCity),
-            destinationCity.length === 3 ? Promise.resolve(destinationCity.toUpperCase()) : resolveIATACode(destinationCity),
-        ]);
-
-        // Tier 1: Duffel Live Offers (supports instant transactional booking)
-        if (originCode && destCode) {
-            const duffelOffers = await duffelSearchFlights({
-                originCode,
-                destinationCode: destCode,
-                departureDate,
-                adults,
-            });
-            if (Array.isArray(duffelOffers) && duffelOffers.length > 0) {
-                return duffelOffers.map((o: any, idx: number) => ({
-                    ...o,
-                    id: o.offerId || `duffel_${idx}`,
-                    tier: idx === 0 ? 'budget' : idx === 1 ? 'value' : 'premium',
-                    comparisonLinks: links,
-                }));
-            }
-        }
-
-        // Tier 2: Amadeus Live Flight Offers Search
-        if (amadeus && originCode && destCode && originCode.length === 3 && destCode.length === 3) {
-            const response = await amadeus.shopping.flightOffersSearch.get({
-                originLocationCode: originCode,
-                destinationLocationCode: destCode,
-                departureDate,
-                adults,
-                max: 5,
-                currencyCode: currency,
-            });
-            const data = response?.data || [];
-            if (data.length > 0) {
-                return data.map((f: any, idx: number): Flight => {
-                    const firstSeg = f.itineraries?.[0]?.segments?.[0];
-                    const lastSeg = f.itineraries?.[0]?.segments?.slice(-1)?.[0];
-                    const carrier = f.validatingAirlineCodes?.[0] || firstSeg?.carrierCode || 'Airline';
-                    const fltNum = firstSeg?.number ? `${carrier}${firstSeg.number}` : undefined;
-                    return {
-                        id: `amadeus_flt_${f.id || idx}`,
-                        offerId: `amadeus_flt_${f.id || idx}`,
-                        flightIata: fltNum,
-                        from: firstSeg?.departure?.iataCode || originCode,
-                        to: lastSeg?.arrival?.iataCode || destCode,
-                        price: parseFloat(f.price?.total || '0'),
-                        currency: f.price?.currency || currency,
-                        date: departureDate,
-                        departureTime: firstSeg?.departure?.at,
-                        arrivalTime: lastSeg?.arrival?.at,
-                        airline: carrier,
-                        duration: f.itineraries?.[0]?.duration || 'N/A',
-                        stops: Math.max(0, (f.itineraries?.[0]?.segments?.length || 1) - 1),
-                        source: 'Amadeus Live GDS',
-                        isEstimate: false,
-                        tier: idx === 0 ? 'budget' : idx === 1 ? 'value' : 'premium',
-                        bookingUrl: links.googleFlights,
-                        comparisonLinks: links,
-                    };
-                });
-            }
-        }
+        const result = await searchFlights({
+            origin: originCity,
+            destination: destinationCity,
+            departDate: departureDate,
+            returnDate: returnDate || null,
+            adults,
+            currency,
+            surface: 'trip-flights',
+        });
+        if (result.options.length) return result.options.slice(0, 12).map(flightOptionToLegacy);
     } catch (err: any) {
-        console.warn('[Agent 3: Flights] Live GDS lookup fell back to estimate:', err?.message || err);
+        console.warn('[Agent 3: Flights] search failed, using estimates:', err?.message || err);
     }
-
-    return generateSmartFlights({
-        origin: originCity,
-        destination: destinationCity,
-        departureDate,
-        returnDate,
-        budget,
-    });
+    return generateSmartFlights({ origin: originCity, destination: destinationCity, departureDate, returnDate, budget });
 }
 
-/**
- * Tiered Live Hotel Procurement: Amadeus Hotel Offers -> Market Estimate Fallback.
- */
+/** Real hotels from the search engine; labelled estimates only when nothing comes back. */
 export async function procureHotels(params: {
     destinationCity: string;
     checkIn: string;
@@ -269,75 +147,29 @@ export async function procureHotels(params: {
     adults?: number;
     budget?: string;
     currency?: string;
+    placeId?: string | null;
+    center?: { lat: number; lng: number } | null;
+    countryCode?: string | null;
 }): Promise<Hotel[]> {
-    const { destinationCity, checkIn, checkOut, nights, adults = 1, budget = 'moderate', currency = 'USD' } = params;
-    const cityClean = destinationCity.split(',')[0].trim();
-    const links = buildHotelLinks(destinationCity, checkIn, checkOut);
-
+    const { destinationCity, checkIn, checkOut, nights, adults = 2, budget = 'moderate', currency = 'USD' } = params;
+    const city = destinationCity.split(',')[0].trim();
     try {
-        const cityCode = destinationCity.length === 3
-            ? destinationCity.toUpperCase()
-            : await resolveIATACode(cityClean);
-
-        if (amadeus && cityCode && cityCode.length === 3) {
-            const hotelList = await amadeus.referenceData.locations.hotels.byCity.get({
-                cityCode,
-                radius: 25,
-                radiusUnit: 'KM',
-                hotelSource: 'ALL',
-            });
-            const hotelIds = (hotelList?.data || [])
-                .slice(0, 10)
-                .map((h: any) => h.hotelId)
-                .filter(Boolean)
-                .join(',');
-
-            if (hotelIds) {
-                const offersRes = await amadeus.shopping.hotelOffersSearch.get({
-                    hotelIds,
-                    adults,
-                    checkInDate: checkIn,
-                    ...(checkOut ? { checkOutDate: checkOut } : {}),
-                    roomQuantity: 1,
-                    currency,
-                });
-                const offersData = offersRes?.data || [];
-                if (offersData.length > 0) {
-                    return offersData.slice(0, 5).map((h: any, idx: number): Hotel => {
-                        const offer = h.offers?.[0];
-                        const total = parseFloat(offer?.price?.total || '120');
-                        const perNight = nights > 0 ? Math.round(total / nights) : total;
-                        return {
-                            id: `amadeus_htl_${offer?.id || h.hotel?.hotelId || idx}`,
-                            offerId: offer?.id || h.hotel?.hotelId,
-                            city: cityClean,
-                            name: h.hotel?.name || `${cityClean} Hotel`,
-                            price: perNight,
-                            currency: offer?.price?.currency || currency,
-                            stars: Number(h.hotel?.rating) || undefined,
-                            roomType: offer?.room?.typeEstimated?.category || offer?.room?.description?.text?.slice(0, 48) || 'Standard Room',
-                            source: 'Amadeus Live GDS',
-                            isEstimate: false,
-                            tier: idx === 0 ? 'budget' : idx === 1 ? 'mid-range' : 'luxury',
-                            tag: idx === 0 ? 'cheapest' : 'best-value',
-                            bookingUrl: links.bookingCom,
-                            comparisonLinks: links,
-                        };
-                    });
-                }
-            }
-        }
+        const result = await searchHotels({
+            destination: destinationCity,
+            placeId: params.placeId,
+            center: params.center,
+            countryCode: params.countryCode,
+            checkIn,
+            checkOut,
+            adults,
+            currency,
+            surface: 'trip-hotels',
+        });
+        if (result.options.length) return result.options.slice(0, 12).map((h) => hotelOptionToLegacy(h, city));
     } catch (err: any) {
-        console.warn('[Agent 3: Hotels] Live GDS lookup fell back to estimate:', err?.message || err);
+        console.warn('[Agent 3: Hotels] search failed, using estimates:', err?.message || err);
     }
-
-    return generateSmartHotels({
-        destination: destinationCity,
-        checkIn,
-        checkOut,
-        nights,
-        budget,
-    });
+    return generateSmartHotels({ destination: destinationCity, checkIn, checkOut, nights, budget });
 }
 
 // ─── Main Agent ───────────────────────────────────────────────────────────────
@@ -351,7 +183,8 @@ export async function researchAgent(plan: PlanResult, input: AgentInput): Promis
 
     const placeDetails: Record<string, PlaceDetail> = {};
     const allCities = new Set(plan.plan.map((d) => d.city));
-    const allActivities = Array.from(new Set(plan.plan.flatMap((d) => d.activities))).slice(0, 20);
+    // Every stop gets verified details (results are cached, so there is no cap).
+    const allActivities = Array.from(new Set(plan.plan.flatMap((d) => d.activities)));
 
     const depDate = input.startDate || new Date(Date.now() + 14 * 86400_000).toISOString().split('T')[0];
     const checkOutDate =
@@ -389,6 +222,9 @@ export async function researchAgent(plan: PlanResult, input: AgentInput): Promis
                       nights: Math.max(1, input.days - 1),
                       budget: input.budget,
                       currency: input.currency || 'USD',
+                      placeId: input.resolvedDestination?.placeId,
+                      center: input.resolvedDestination?.center,
+                      countryCode: input.resolvedDestination?.countryCode,
                   })
                 : Promise.resolve(
                       generateSmartHotels({
@@ -399,9 +235,9 @@ export async function researchAgent(plan: PlanResult, input: AgentInput): Promis
                           budget: input.budget,
                       })
                   ),
-            openWeatherForecast(input.destination).catch(() => null),
+            openWeatherForecast(input.destination, input.resolvedDestination?.center).catch(() => null),
             getCurrencyRates(input.currency || 'USD').catch(() => null),
-            googleGeocode(input.destination).catch(() => null),
+            input.resolvedDestination ? Promise.resolve(null) : googleGeocode(input.destination).catch(() => null),
         ]);
 
         // Build lookup map of known placeIds from Agent 1's Truth Pool to skip redundant searchText calls
@@ -410,6 +246,13 @@ export async function researchAgent(plan: PlanResult, input: AgentInput): Promis
             if (v?.name && v?.placeId) {
                 knownPlaceIdMap.set(String(v.name).toLowerCase().trim(), String(v.placeId));
             }
+        }
+        // The planner's own place IDs are authoritative.
+        for (const day of plan.plan) {
+            day.activities.forEach((name, i) => {
+                const id = day.activityPlaceIds?.[i];
+                if (id) knownPlaceIdMap.set(name.toLowerCase().trim(), id);
+            });
         }
 
         // Fetch verified Google Places details + Air Quality in bounded parallel batches
@@ -435,7 +278,11 @@ export async function researchAgent(plan: PlanResult, input: AgentInput): Promis
             );
         }
 
-        const firstGeo = Array.isArray(geoList) && geoList[0] ? { lat: geoList[0].lat, lng: geoList[0].lon } : undefined;
+        const firstGeo = input.resolvedDestination
+            ? input.resolvedDestination.center
+            : Array.isArray(geoList) && geoList[0]
+            ? { lat: geoList[0].lat, lng: geoList[0].lon }
+            : undefined;
 
         console.log(
             `[Agent 3: Research] Found ${flights.length} flights, ${hotels.length} hotels, ${Object.keys(placeDetails).length} place details, weather=${Boolean(weather)}.`

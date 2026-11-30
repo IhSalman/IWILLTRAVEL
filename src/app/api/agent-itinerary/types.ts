@@ -13,11 +13,44 @@
  */
 
 import type { ESGReport } from '@/lib/esg-calculator';
+import type { ResolvedDestination } from '@/lib/geo/destination';
+import type { AreaPlace } from './tools';
+import type { WikiFact } from '@/lib/enrichment/wikipedia';
+import type { MealPick } from '@/lib/agents/meal-planner';
+import type { DayRouteLeg, TripSchedule } from './agents/schedule';
+import type { FlightOption, HotelOption } from '@/lib/travel-search/types';
+
+// ─── VERIFICATION ────────────────────────────────────────────────────────────
+
+/** Proof attached to every place a traveller sees. */
+export interface Verification {
+    status: 'verified' | 'needs_check';
+    sources: string[]; // 'google_places' | 'openstreetmap' | 'wikidata'
+    checks: string[]; // geo-gate checks that passed, plus e.g. 'open_at_time'
+    checkedAt: string;
+}
+
+/** A venue in the Truth Pool: a geofenced, gate-checked Google place. */
+export type PoolVenue = AreaPlace & {
+    /** Short ID the planner LLM uses ("V12"). */
+    vid: string;
+    score: number;
+    verification: Verification;
+    /** Matching English Wikipedia article, when one exists nearby. */
+    wiki?: WikiFact;
+};
+
+export type Dietary = 'none' | 'halal' | 'vegetarian' | 'vegan';
 
 // ─── USER INPUT ──────────────────────────────────────────────────────────────
 
 export interface AgentInput {
     destination: string;
+    /** Place ID picked from autocomplete; wins over free text. */
+    destinationPlaceId?: string;
+    /** Set by Agent 0 before discovery. */
+    resolvedDestination?: ResolvedDestination;
+    dietary?: Dietary;
     days: number;
     startDate?: string;
     endDate?: string;
@@ -31,17 +64,20 @@ export interface AgentInput {
     includeHotels?: boolean;
     customBudget?: number;     
     currency?: string;         
-    discoveredVenues?: any[];  // Grounding pool from Agent 1
+    discoveredVenues?: PoolVenue[];  // Truth Pool from Agent 1
 }
 
 // ─── AGENT 1: DISCOVERY ──────────────────────────────────────────────────────
 
 export interface DiscoveryResult {
-    venues: any[];
+    venues: PoolVenue[];
     source: string;
     timestamp: string;
     fallbackUsed?: boolean;
     error?: string;
+    /** Count of rejected places per reason code (wrong_country, outside_area, ...). */
+    rejected: Record<string, number>;
+    qualityFloor?: 'standard' | 'adaptive';
 }
 
 // ─── AGENT 2: PLANNING ───────────────────────────────────────────────────────
@@ -53,7 +89,24 @@ export interface PlanDay {
     neighborhood: string;
     neighborhoodDescription?: string;
     activities: string[];
+    /** Google place IDs, parallel to `activities`. */
+    activityPlaceIds?: string[];
     transitNote?: string;
+    /** Base city of this day (multi-city trips). */
+    cityPlaceId?: string;
+    /** Set on the first day in a new base city. */
+    arrival?: Transfer;
+}
+
+/** Travel between two base cities on a multi-city trip. */
+export interface Transfer {
+    fromCity: string;
+    toCity: string;
+    mode: 'WALK' | 'DRIVE' | 'TRANSIT';
+    minutes?: number;
+    distanceKm?: number;
+    transitLines?: string[];
+    polyline?: string;
 }
 
 export interface PlanResult {
@@ -86,6 +139,8 @@ export interface Flight {
     isEstimate?: boolean;
     tier?: 'budget' | 'value' | 'premium';
     comparisonLinks?: any;
+    /** Full search result (route, legs, tags, affiliate link) when it came from the search engine. */
+    option?: FlightOption;
 }
 
 export interface Hotel {
@@ -107,9 +162,12 @@ export interface Hotel {
     tag?: string;
     imageUrl?: string;
     location?: string;
+    /** Full search result (rating, distance, tags, affiliate links) when it came from the search engine. */
+    option?: HotelOption;
 }
 
 export interface PlaceDetail {
+    placeId?: string;
     name: string;
     address: string;
     rating: number;
@@ -117,9 +175,19 @@ export interface PlaceDetail {
     summary: string;
     photoUrl: string | null;
     openingHours: string[];
+    openingHoursNext7Days?: string[];
     types: string[];
+    primaryType?: string | null;
+    priceLevel?: string | null;
     lat?: number;
     lng?: number;
+    businessStatus?: string | null;
+    googleMapsUri?: string | null;
+    countryCode?: string;
+    locality?: string;
+    wheelchairAccessibleEntrance?: boolean | null;
+    websiteUri?: string | null;
+    topReviews?: { author: string; rating: number; text: string; timeAgo: string }[];
     airQuality?: {
         aqi: number;
         category: string;
@@ -169,12 +237,17 @@ export interface PlaceSearchResult {
     types: string[];
     lat?: number;
     lng?: number;
+    placeId?: string;
+    googleMapsUri?: string | null;
 }
 
 export interface ExperienceDay {
     day: number;
     activities: PlaceSearchResult[];
     restaurants: PlaceSearchResult[];
+    /** Verified lunch/dinner picks anchored to that day's stops. */
+    meals?: { lunch: MealPick | null; dinner: MealPick | null };
+    notes?: string[];
 }
 
 export interface ExperienceResult {
@@ -206,6 +279,9 @@ export interface SustainabilityResult {
 export interface FinalActivity {
     time: string;
     title: string;
+    placeId?: string;
+    googleMapsUri?: string | null;
+    verification?: Verification;
     description: string;
     highlights: string[];
     photoUrl: string | null;
@@ -231,6 +307,11 @@ export interface FinalActivity {
     accessibilityNote?: string;
     category?: string;
     bestTimeToVisit?: string;
+    wikipediaUrl?: string;
+    wikiDescription?: string;
+    /** Encoded polyline of the route to the next stop. */
+    routeToNextPolyline?: string;
+    transitLines?: string[];
     airQuality?: {
         aqi: number;
         category: string;
@@ -245,15 +326,46 @@ export interface FinalDay {
     weekday?: string;
     theme: string;
     areaFocus: string;
+    neighborhood?: string;
+    neighborhoodDescription?: string;
     difficulty: 'high' | 'medium' | 'low';
     pace: string;
     activities: FinalActivity[];
+    /** Verified lunch/dinner next to that day's stops. */
+    meals?: { lunch: MealPick | null; dinner: MealPick | null };
+    /** Travel legs between consecutive stops, in the trip's travel mode. */
+    route?: { mode: 'WALK' | 'DRIVE' | 'TRANSIT'; legs: (DayRouteLeg | null)[] };
+    /** Travel from the previous base city (first day in a new city). */
+    arrival?: Transfer;
+    transitBetweenActivities?: string;
     dayResources: any;
+}
+
+/** What the final verifier checked, with real counts (shown in the app instead of fixed badges). */
+export interface QualityReport {
+    checkedAt: string;
+    destination: string;
+    stops: number;
+    verifiedStops: number;
+    placeIdCoverage: number;
+    wrongCountryStops: number;
+    outOfAreaStops: number;
+    closedAtTimeStops: number;
+    duplicateStops: number;
+    meals: number;
+    mealsVerifiedOpen: number;
+    mealsDropped: number;
+    routeLegs: number;
+    routeLegsWithTimes: number;
+    replaced: { day: number; from: string; to: string; reason: string }[];
+    dropped: { day: number; name: string; reason: string }[];
 }
 
 export interface BlackboardState {
     truthPool: any[];
     groundingSource: string;
+    destination?: Pick<ResolvedDestination, 'placeId' | 'name' | 'label' | 'kind' | 'countryCode' | 'center' | 'viewport' | 'radiusKm'>;
+    rejectedPlaces?: Record<string, number>;
     weather?: any;
     currency?: any;
     locationCoords?: { lat: number; lng: number };
@@ -278,6 +390,7 @@ export interface FinalItinerary {
     hotelInfo?: Hotel[];
     esgReport?: ESGReport;
     blackboardState?: BlackboardState;
+    qualityReport?: QualityReport;
     _tokens?: any;
 }
 
@@ -285,6 +398,7 @@ export interface ComposerInput {
     input: AgentInput;
     plan: PlanResult;
     research: ResearchResult;
+    schedule: TripSchedule;
     experiences: ExperienceResult;
     flightAnalysis: FlightAnalysis;
     budgetCheck: BudgetResult;

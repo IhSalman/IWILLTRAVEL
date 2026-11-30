@@ -1,416 +1,297 @@
 /**
- * Agent 8: Global Composer Agent
- * Hybrid deterministic + LLM synthesis component:
- * 1. Reconciles temporal schedules against verified Google Places opening hours
- *    (eliminating closed-weekday visits and past-closing overhangs).
- * 2. Generates rich, grounded narrative via Zod-validated self-healing LLM call.
- * 3. Injects Google Routes transit times and persists Blackboard State for live updates.
+ * Agent 8: Composer
+ *
+ * Assembles the final itinerary from verified data. Facts (names, addresses,
+ * coordinates, ratings, hours, visit length, price level, accessibility, maps
+ * links, travel times, restaurants) come from Google / Wikipedia data and the
+ * schedule. The LLM only writes narrative (titles, descriptions, tips), and is
+ * given nothing but verified facts to write from.
  */
 
-import { generateStructuredWithRetry } from '@/utils/ai-config';
+import { generateStructuredWithRetry, type UsageContext } from '@/utils/ai-config';
 import { Agent8CreativeOutputSchema, FinalItinerarySchema } from '../schemas';
-import { reconcileTemporalSchedule } from '@/lib/agents/temporal-scheduler';
-import type {
-    ComposerInput,
-    FinalItinerary,
-    PlanDay,
-    ExperienceDay,
-    PlaceSearchResult,
-} from '../types';
-import { calculateTravelTime, googlePlaceDetails } from '../tools';
+import { calculateTravelTime } from '../tools';
+import { costLabel, formatDuration } from '@/lib/agents/visit-facts';
+import { checkPlace } from '@/lib/geo/geo-gate';
+import type { ComposerInput, ExperienceDay, FinalActivity, FinalItinerary, PlaceSearchResult, PoolVenue, Verification } from '../types';
+import type { DayRouteLeg } from './schedule';
 
-export async function finalComposerAgent(data: ComposerInput): Promise<FinalItinerary> {
-    console.log('[Agent 8: Composer] Reconciling temporal schedule & finalizing itinerary...');
+const humanType = (t?: string | null) => (t ? t.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) : '');
 
-    const { input, plan, research, experiences, flightAnalysis, budgetCheck, optimizedRoute, sustainability } = data;
-
-    // Step 1: Deterministic Opening-Hours Reconciliation (swaps closed weekdays & fixes closing overhangs)
-    const { adjustedDays, auditFixes } = reconcileTemporalSchedule({
-        planDays: plan.plan,
-        startDate: input.startDate,
-        placeDetails: research.placeDetails,
-        discoveredVenues: input.discoveredVenues,
-    });
-
-    // Fetch placeDetails for any Truth Pool replacement venues swapped in during temporal reconciliation.
-    // Pass the known Place ID from the pool so this skips the extra (billed) text search.
-    const reconciledNames = Array.from(
-        new Set(adjustedDays.flatMap((d) => d.slots.map((s) => s.name)))
-    );
-    const placeIdByName = new Map<string, string>();
-    for (const v of input.discoveredVenues || []) {
-        if (v?.name && v?.placeId) placeIdByName.set(String(v.name).toLowerCase(), String(v.placeId));
-    }
-    await Promise.all(
-        reconciledNames.map(async (actName) => {
-            if (!research.placeDetails[actName]) {
-                const knownId = placeIdByName.get(actName.toLowerCase());
-                const detail = await googlePlaceDetails(actName, input.destination, knownId).catch(() => null);
-                if (detail) {
-                    research.placeDetails[actName] = detail as any;
-                }
-            }
-        })
-    );
-
-    // Sync reconciled activity names back into plan.plan for accurate narrative generation
-    plan.plan.forEach((pDay, idx) => {
-        if (adjustedDays[idx]) {
-            pDay.activities = adjustedDays[idx].slots.map((s) => s.name);
-            if (adjustedDays[idx].date) pDay.date = adjustedDays[idx].date;
-        }
-    });
-
-    // Build context for creative synthesis
-    const uniquePlaceNames: string[] = Array.from(
-        new Set(plan.plan.flatMap((d: PlanDay) => d.activities))
-    ).slice(0, 20);
-
-    const dayContextBlocks = plan.plan
-        .map((d: PlanDay, idx: number) => {
-            const nbhd = d.neighborhood || d.city;
-            const wk = adjustedDays[idx]?.weekday ? ` [${adjustedDays[idx].weekday}]` : '';
-            return `Day ${d.day}${wk} — ${d.city} (${nbhd}): ${d.activities.join(', ')}`;
-        })
-        .join('\n');
-
-    const weatherContext = research.weather
-        ? JSON.stringify(research.weather).substring(0, 400)
-        : 'No weather data';
-    const currencyContext = research.currency
-        ? `Base: ${research.currency.base}. EUR: ${research.currency.rates?.EUR}, GBP: ${research.currency.rates?.GBP}`
-        : 'No currency data';
-
-    const creativePrompt = `You are a Pulitzer-level travel writer for a premium app. Generate immersive content for a ${input.days}-day trip to ${input.destination}.
-Traveler: ${input.travelerType} | Budget: ${input.budget} | Style: ${input.travelStyle} | Interests: ${input.interests.join(', ')}
-
-ITINERARY (reference only — DO NOT modify structure):
-${dayContextBlocks}
-
-Return ONLY this JSON (no markdown, no preamble):
-{
-  "title": "6-9 word evocative trip title",
-  "overview": "3-4 sentence narrative mentioning 2-3 specific real places from the itinerary",
-  "bestTimeToVisit": "Best months/seasons with weather impact",
-  "whyThisPlan": ["Strategic geo-clustering reason", "Interest alignment reason", "Practical reason", "Hidden gem reason"],
-  "travelTips": ["Destination-specific tip", "Transport hack", "Recommended app to download", "Local etiquette tip", "Airport to hotel tip"],
-  "localCustoms": ["Cultural norm", "Dining etiquette", "Tipping policy", "Dress code at sites"],
-  "safetyAdvice": ["Most common scam", "Areas to avoid", "Emergency number", "Health recommendation"],
-  "budgetTips": ["Free version of paid attraction", "Best souvenir timing", "Meal splurge vs save tip", "Transit pass tip"],
-  "weatherForecast": "Weather narrative using provided data",
-  "currencyAdvice": "Exchange rate tips and payment methods",
-  "dayThemes": [${plan.plan.map((_: PlanDay, i: number) => `"Vivid Day ${i + 1} theme for its specific neighborhood"`).join(', ')}],
-  "activityDescriptions": {
-${uniquePlaceNames
-    .map(
-        (n: string) => `    "${n}": {
-      "description": "3-4 immersive sentences about ${n}: history, atmosphere, iconic detail, and why this traveler will love it",
-      "highlights": ["specific iconic feature", "hidden detail tourists miss", "best photo spot", "sensory highlight", "practical tip"],
-      "cost": "exact entry fee or Free",
-      "duration": "realistic visit time e.g. 2-3 hours",
-      "tip": "insider secret",
-      "bestTimeToVisit": "best time of day to visit",
-      "mealNearby": "1-2 specific nearby restaurants within walking distance",
-      "transportToNext": "how to reach the next activity from here",
-      "category": "Museum|Temple|Park|Market|Landmark|Food|Nature|Shopping",
-      "accessibilityNote": "wheelchair access or physical demand note"
-    }`
-    )
-    .join(',\n')}
-  }
+function legText(leg: DayRouteLeg | null | undefined): string {
+    if (!leg) return '';
+    const how = leg.mode === 'DRIVE' ? 'drive' : leg.mode === 'TRANSIT' ? 'by public transport' : 'walk';
+    const lines = leg.transitLines?.length ? ` (${leg.transitLines.join(', ')})` : '';
+    return `${leg.minutes} min ${how}${lines} · ${leg.distanceKm} km to the next stop`;
 }
 
-Weather data: ${weatherContext}
-Currency: ${currencyContext}
+export async function finalComposerAgent(data: ComposerInput, usage?: UsageContext): Promise<FinalItinerary> {
+    console.log('[Agent 8: Composer] Assembling the itinerary from verified data...');
+    const { input, plan, research, schedule, experiences, flightAnalysis, budgetCheck, optimizedRoute, sustainability } = data;
+    const dest = input.resolvedDestination;
+    const destName = dest?.name || input.destination;
+    const pool: PoolVenue[] = input.discoveredVenues || [];
+    const venueById = new Map(pool.map((v) => [v.placeId, v] as [string, PoolVenue]));
+    const venueByLower = new Map(pool.map((v) => [v.name.toLowerCase(), v] as [string, PoolVenue]));
 
-CRITICAL RULES:
-1. Output ONLY raw JSON — no markdown, no explanations before or after.
-2. The activityDescriptions keys above are PRE-SET — use them EXACTLY as written. Do NOT rename, skip, or add keys.
-3. Replace every placeholder string with real, specific content about the actual place.
-4. Every description must be at least 3 sentences. No generic filler.`;
+    // ── Travel times for legs the routing step did not fill (one call per pair, cached) ──
+    const mode: DayRouteLeg['mode'] = input.transport === 'public' ? 'TRANSIT' : input.transport === 'rental' ? 'DRIVE' : 'WALK';
+    const coordsOf = (name: string) => {
+        const d = research.placeDetails[name];
+        if (typeof d?.lat === 'number' && typeof d?.lng === 'number') return { lat: d.lat, lng: d.lng };
+        const v = venueByLower.get(name.toLowerCase());
+        return v ? { lat: v.lat, lng: v.lng } : null;
+    };
+    await Promise.all(
+        schedule.days.flatMap((day) =>
+            day.stops.slice(0, -1).map(async (stop, i) => {
+                if (day.legs[i]) return;
+                const a = coordsOf(stop.name);
+                const b = coordsOf(day.stops[i + 1].name);
+                if (!a || !b) return;
+                const r = await calculateTravelTime({ originLat: a.lat, originLng: a.lng, destinationLat: b.lat, destinationLng: b.lng, travelMode: mode }).catch(() => null);
+                if (r) day.legs[i] = { fromPlaceId: stop.placeId, toPlaceId: day.stops[i + 1].placeId, mode, minutes: r.minutes, distanceKm: r.distanceKm };
+            }),
+        ),
+    );
 
-    function fuzzyFind(dict: Record<string, any>, key: string): any {
-        if (dict[key]) return dict[key];
-        const lower = key.toLowerCase();
-        const ciKey = Object.keys(dict).find((k) => k.toLowerCase() === lower);
-        if (ciKey) return dict[ciKey];
-        const partialKey = Object.keys(dict).find(
-            (k) => lower.includes(k.toLowerCase()) || k.toLowerCase().includes(lower)
-        );
-        if (partialKey) return dict[partialKey];
-        return {};
-    }
+    // ── Verified facts for the writer ──
+    const allStops = schedule.days.flatMap((d) => d.stops);
+    const describe = allStops.slice(0, 28);
+    const factLine = (name: string) => {
+        const d = research.placeDetails[name];
+        const v = venueByLower.get(name.toLowerCase());
+        const facts = [
+            humanType(d?.primaryType || v?.primaryType),
+            v?.wiki?.description ? `Wikipedia: ${v.wiki.description}` : '',
+            d?.summary ? `Google: ${d.summary}` : '',
+            d?.topReviews?.[0]?.text ? `Visitor review: "${d.topReviews[0].text.slice(0, 160)}"` : '',
+        ].filter(Boolean);
+        return `- "${name}": ${facts.join(' | ') || 'no extra facts'}`;
+    };
+    const dayLines = schedule.days
+        .map((d, i) => `Day ${d.day} (${d.weekday}) — ${plan.plan[i]?.neighborhood || destName}: ${d.stops.map((s) => s.name).join(', ')}`)
+        .join('\n');
 
-    async function geocodeFallback(name: string, city: string): Promise<{ lat: number; lng: number } | null> {
-        try {
-            const q = encodeURIComponent(`${name}, ${city}`);
-            const url = `https://nominatim.openstreetmap.org/search?q=${q}&format=json&limit=1`;
-            const res = await fetch(url, {
-                headers: { 'User-Agent': 'TravelAIApp/2.0 (travel planning)' },
-                signal: AbortSignal.timeout(3000),
-            });
-            const data = await res.json();
-            if (data?.[0]) return { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon) };
-        } catch {
-            /* silent fallback */
-        }
-        return null;
-    }
+    const creativePrompt = `You write short, accurate travel copy for a ${input.days}-day trip to ${dest?.label || input.destination}.
+Traveller: ${input.travelerType} | Budget: ${input.budget} | Style: ${input.travelStyle} | Interests: ${input.interests.join(', ') || 'sightseeing'}
 
-    // Run Creative LLM synthesis and Geocode + Google Routes transit calculations in parallel
+DAYS (fixed — do not change):
+${dayLines}
+
+VERIFIED FACTS PER PLACE (write only from these and widely known facts about the place):
+${describe.map((s) => factLine(s.name)).join('\n')}
+
+RULES:
+- Never state prices, opening hours, distances, travel times, phone numbers or dates; the app shows verified values for those.
+- Never mention places that are not in the DAYS list.
+- If you are unsure about a detail, leave it out.
+- Keys in "activityDescriptions" must be exactly the place names above.
+
+Return ONLY this JSON:
+{
+  "title": "6-9 word trip title",
+  "overview": "3 sentences naming 2-3 places from the days above",
+  "bestTimeToVisit": "Seasons that suit ${destName}, in one sentence",
+  "whyThisPlan": ["reason based on how the days are grouped", "reason based on the interests", "practical reason"],
+  "travelTips": ["practical tip for ${destName}", "getting-around tip", "etiquette tip"],
+  "localCustoms": ["custom", "dining etiquette", "tipping norm"],
+  "safetyAdvice": ["general safety tip", "health or weather tip"],
+  "budgetTips": ["saving tip", "saving tip"],
+  "dayThemes": [${schedule.days.map((d) => `"theme for Day ${d.day}"`).join(', ')}],
+  "activityDescriptions": {
+${describe.map((s) => `    "${s.name}": { "description": "2-3 sentences", "highlights": ["what to see", "what to see"], "tip": "one practical visiting tip" }`).join(',\n')}
+  }
+}`;
+
     let creative: any = {};
-    const transitMap = new Map<string, { minutes: number; mode: string; distanceKm: number }>();
+    try {
+        const result = await generateStructuredWithRetry(creativePrompt, Agent8CreativeOutputSchema, { role: 'creative', maxRetries: 2, usage });
+        creative = { ...result.data, _tokens: { ...result.usage, model: result.model } };
+    } catch (err: any) {
+        console.warn('[Agent 8: Composer] Writer failed; using verified summaries only:', err.message);
+    }
+    const descs: Record<string, any> = creative.activityDescriptions || {};
+    const descFor = (name: string) => descs[name] || descs[Object.keys(descs).find((k) => k.toLowerCase() === name.toLowerCase()) || ''] || {};
 
-    const creativeTask = (async () => {
-        try {
-            const result = await generateStructuredWithRetry(creativePrompt, Agent8CreativeOutputSchema, {
-                role: 'creative',
-                maxRetries: 2,
-            });
-            creative = { ...result.data, _tokens: result.usage };
-        } catch (err: any) {
-            console.warn('[Agent 8: Composer] Structured LLM retries exhausted, using deterministic defaults:', err.message);
-        }
-    })();
+    const checkedAt = new Date().toISOString();
+    const placeUrl = (p: { name: string; placeId?: string; googleMapsUri?: string | null }) =>
+        p.googleMapsUri ||
+        (p.placeId
+            ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(p.name)}&query_place_id=${p.placeId}`
+            : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${p.name} ${destName}`)}`);
 
-    const routesAndGeocodeTask = (async () => {
-        // 1. Resolve any missing coordinates into research.placeDetails
-        const missingCoords: Array<{ name: string; city: string }> = [];
-        plan.plan.forEach((planDay, dayIdx) => {
-            const slots = adjustedDays[dayIdx]?.slots || [];
-            slots.forEach((slot) => {
-                const detail = research.placeDetails[slot.name] || fuzzyFind(research.placeDetails, slot.name);
-                if (!detail?.lat) {
-                    missingCoords.push({ name: slot.name, city: planDay.city });
-                }
-            });
-        });
+    const days = schedule.days.map((sDay, dayIdx) => {
+        const planDay = plan.plan[dayIdx];
+        const neighborhood = planDay?.neighborhood || destName;
+        const expDay = experiences.experiences.find((e: ExperienceDay) => e.day === sDay.day);
 
-        if (missingCoords.length > 0) {
-            await Promise.all(
-                missingCoords.slice(0, 10).map(async (item) => {
-                    const coords = await geocodeFallback(item.name, item.city);
-                    if (coords) {
-                        const existing = research.placeDetails[item.name] || fuzzyFind(research.placeDetails, item.name) || {};
-                        research.placeDetails[item.name] = { ...existing, name: item.name, lat: coords.lat, lng: coords.lng } as any;
-                    }
-                })
-            );
-        }
-
-        // 2. Calculate all consecutive transit intervals across all days in parallel
-        const mode = (input.transport as string) === 'public' ? 'TRANSIT' : 'WALK';
-        await Promise.all(
-            adjustedDays.map(async (sDay, dayIdx) => {
-                const slots = sDay?.slots || [];
-                await Promise.all(
-                    slots.slice(0, -1).map(async (slot, i) => {
-                        const nextSlot = slots[i + 1];
-                        const curDetail = research.placeDetails[slot.name] || fuzzyFind(research.placeDetails, slot.name);
-                        const nxtDetail = research.placeDetails[nextSlot.name] || fuzzyFind(research.placeDetails, nextSlot.name);
-                        if (curDetail?.lat && curDetail?.lng && nxtDetail?.lat && nxtDetail?.lng) {
-                            const res = await calculateTravelTime({
-                                originLat: curDetail.lat,
-                                originLng: curDetail.lng,
-                                destinationLat: nxtDetail.lat,
-                                destinationLng: nxtDetail.lng,
-                                travelMode: mode as 'WALK' | 'TRANSIT',
-                            }).catch(() => null);
-                            if (res) {
-                                transitMap.set(`${dayIdx}_${i}`, res);
-                            }
-                        }
-                    })
-                );
-            })
-        );
-    })();
-
-    await Promise.all([creativeTask, routesAndGeocodeTask]);
-
-    const actDescs: Record<string, any> = creative.activityDescriptions || {};
-    const dayThemes: string[] = creative.dayThemes || [];
-
-    const days = plan.plan.map((planDay: PlanDay, dayIdx: number) => {
-        const expDay = experiences.experiences.find((e: ExperienceDay) => e.day === planDay.day);
-        const neighborhood = planDay.neighborhood || planDay.city;
-        const transitNote = planDay.transitNote || `Use ${input.transport} to get around ${neighborhood}.`;
-        const scheduledDay = adjustedDays[dayIdx];
-
-        const activities = (scheduledDay?.slots || []).map((slot, actIdx) => {
-            const actName = slot.name;
-            const detail = research.placeDetails[actName] || fuzzyFind(research.placeDetails, actName);
-            const desc = fuzzyFind(actDescs, actName);
-            const routeInfo = transitMap.get(`${dayIdx}_${actIdx}`);
+        const activities: FinalActivity[] = sDay.stops.map((stop, i) => {
+            const d = research.placeDetails[stop.name];
+            const v = (stop.placeId && venueById.get(stop.placeId)) || venueByLower.get(stop.name.toLowerCase());
+            const desc = descFor(stop.name);
+            const lat = d?.lat ?? v?.lat;
+            const lng = d?.lng ?? v?.lng;
+            const placeId = d?.placeId || v?.placeId || stop.placeId;
+            const googleMapsUri = d?.googleMapsUri || v?.googleMapsUri || null;
+            const gate = dest
+                ? checkPlace({ lat, lng, countryCode: d?.countryCode || v?.countryCode, businessStatus: d?.businessStatus ?? v?.businessStatus, primaryType: d?.primaryType || v?.primaryType, types: v?.types }, dest)
+                : null;
+            const checks: string[] = [...(gate?.checks || [])];
+            if (stop.openingHoursVerified && !stop.hoursConflict) checks.push('open_at_time');
+            if (d) checks.push('details_by_place_id');
+            const verification: Verification = {
+                status: gate?.ok && placeId && d ? 'verified' : 'needs_check',
+                sources: ['google_places', ...(v?.wiki ? ['wikipedia'] : [])],
+                checks,
+                checkedAt,
+            };
+            const leg = sDay.legs[i];
+            const factual = [v?.wiki?.description, d?.summary].filter(Boolean).join('. ');
             return {
-                time: slot.time,
-                title: actName,
-                description:
-                    desc.description && desc.description.length > 50
-                        ? desc.description
-                        : detail?.summary && detail.summary.length > 20
-                        ? detail.summary
-                        : desc.description || `Discover ${actName} in ${planDay.city}.`,
-                highlights:
-                    Array.isArray(desc.highlights) && desc.highlights.length > 0
-                        ? desc.highlights
-                        : detail?.types?.length
-                        ? [`Known for: ${detail.types.join(', ')}`]
-                        : [],
-                photoUrl: detail?.photoUrl || null,
-                aerialVideoUrl: (detail as any)?.aerialVideoUrl || null,
-                editorialSummary: detail?.summary || '',
-                duration: desc.duration || '2–3 hours',
-                cost: desc.cost || 'Varies',
-                tip: slot.adjustmentNote ? `${desc.tip ? desc.tip + ' · ' : ''}${slot.adjustmentNote}` : desc.tip || '',
-                category: desc.category || (detail?.types?.length ? detail.types[0] : ''),
-                bestTimeToVisit: desc.bestTimeToVisit || '',
-                rating: detail?.rating || 0,
-                totalRatings: detail?.totalRatings || 0,
-                address: detail?.address || '',
-                openingHours: detail?.openingHours || [],
-                openingHoursVerified: slot.openingHoursVerified,
-                ...(slot.adjustmentNote ? { scheduleAdjustmentNote: slot.adjustmentNote } : {}),
-                source: detail?.address ? 'Google Maps' : 'Verified Fallback',
-                transportNote: desc.transportToNext || `Reachable via ${input.transport}.`,
-                mealNearby: desc.mealNearby || '',
-                accessibilityNote: desc.accessibilityNote || '',
-                bookingUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-                    actName + ' ' + planDay.city
-                )}`,
-                lat: detail?.lat,
-                lng: detail?.lng,
-                airQuality: detail?.airQuality || null,
-                ...(routeInfo
+                time: stop.time,
+                title: stop.name,
+                placeId,
+                googleMapsUri,
+                verification,
+                description: typeof desc.description === 'string' && desc.description.length > 40 ? desc.description : factual,
+                highlights: Array.isArray(desc.highlights) ? desc.highlights.slice(0, 4) : [],
+                photoUrl: d?.photoUrl || null,
+                editorialSummary: d?.summary || '',
+                duration: formatDuration(Math.max(0, stop.endMin - stop.startMin)),
+                cost: costLabel(d?.priceLevel ?? v?.priceLevel),
+                tip: [desc.tip, stop.adjustmentNote].filter(Boolean).join(' · '),
+                category: humanType(d?.primaryType || v?.primaryType),
+                rating: d?.rating || v?.rating || 0,
+                totalRatings: d?.totalRatings || v?.totalRatings || 0,
+                address: d?.address || v?.address || '',
+                openingHours: d?.openingHours || [],
+                openingHoursVerified: stop.openingHoursVerified && !stop.hoursConflict,
+                ...(stop.adjustmentNote ? { scheduleAdjustmentNote: stop.adjustmentNote } : {}),
+                source: verification.status === 'verified' ? 'Google Maps' : 'Google Places (unconfirmed details)',
+                transportNote: legText(leg),
+                accessibilityNote:
+                    d?.wheelchairAccessibleEntrance === true
+                        ? 'Wheelchair-accessible entrance'
+                        : d?.wheelchairAccessibleEntrance === false
+                        ? 'Entrance is not wheelchair accessible'
+                        : '',
+                bookingUrl: placeUrl({ name: stop.name, placeId, googleMapsUri }),
+                ...(v?.wiki ? { wikipediaUrl: v.wiki.wikipediaUrl, wikiDescription: v.wiki.description } : {}),
+                lat,
+                lng,
+                airQuality: (d as any)?.airQuality || null,
+                ...(leg
                     ? {
-                          transitToNextMinutes: routeInfo.minutes,
-                          transitToNextMode: routeInfo.mode,
-                          transitToNextKm: routeInfo.distanceKm,
+                          transitToNextMinutes: leg.minutes,
+                          transitToNextMode: leg.mode,
+                          transitToNextKm: leg.distanceKm,
+                          ...(leg.polyline ? { routeToNextPolyline: leg.polyline } : {}),
+                          ...(leg.transitLines?.length ? { transitLines: leg.transitLines } : {}),
                       }
                     : {}),
-            };
+            } as FinalActivity;
         });
 
-        const whereToEat = (expDay?.restaurants || []).map((r: PlaceSearchResult) => ({
-            label: r.name,
-            url: `https://maps.google.com/?q=${encodeURIComponent(r.name + ' ' + (r.address || planDay.city))}`,
-            rating: r.rating || 0,
-            lat: r.lat,
-            lng: r.lng,
-        }));
-
-        const expLinks = (expDay?.activities || []).map((a: PlaceSearchResult) => ({
-            label: a.name,
-            url: `https://maps.google.com/?q=${encodeURIComponent(a.name + ' ' + (a.address || planDay.city))}`,
-            lat: a.lat,
-            lng: a.lng,
-        }));
+        const toLink = (p: PlaceSearchResult) => ({
+            label: p.name,
+            url: placeUrl(p),
+            placeId: p.placeId,
+            address: p.address,
+            rating: p.rating || 0,
+            totalRatings: p.totalRatings || 0,
+            lat: p.lat,
+            lng: p.lng,
+        });
 
         return {
-            day: planDay.day,
-            date: scheduledDay?.date || planDay.date,
-            weekday: scheduledDay?.weekday,
-            theme: dayThemes[dayIdx] || `Discovering ${neighborhood}, ${planDay.city}`,
-            areaFocus: planDay.city,
+            day: sDay.day,
+            date: sDay.date || planDay?.date,
+            weekday: sDay.weekday,
+            theme: creative.dayThemes?.[dayIdx] || `${neighborhood}, ${destName}`,
+            areaFocus: planDay?.city || destName,
             neighborhood,
-            neighborhoodDescription: planDay.neighborhoodDescription || '',
+            neighborhoodDescription: planDay?.neighborhoodDescription || '',
             difficulty: 'medium' as const,
-            pace: (input.travelStyle === 'relaxed'
-                ? 'easy'
-                : input.travelStyle === 'adventure'
-                ? 'packed'
-                : 'moderate') as 'easy' | 'moderate' | 'packed',
+            pace: input.travelStyle === 'relaxed' ? 'easy' : input.travelStyle === 'adventure' ? 'packed' : 'moderate',
             activities,
-            transitBetweenActivities: transitNote,
+            ...(expDay?.meals ? { meals: expDay.meals } : {}),
+            ...(planDay?.arrival ? { arrival: planDay.arrival } : {}),
+            route: { mode, legs: sDay.legs },
+            transitBetweenActivities: planDay?.transitNote || '',
             dayResources: {
-                whereToEat,
-                experiences: expLinks,
-                transportTip: `Use ${input.transport} in ${neighborhood}. ${transitNote}`,
+                whereToEat: (expDay?.restaurants || []).map(toLink),
+                experiences: (expDay?.activities || []).map(toLink),
+                transportTip: planDay?.transitNote || '',
+                ...(expDay?.notes?.length ? { notes: expDay.notes } : {}),
             },
         };
     });
 
     const currSymbol = input.currency === 'EUR' ? '€' : input.currency === 'GBP' ? '£' : '$';
     const itinerary: FinalItinerary = {
-        title: creative.title || `${input.days}-Day ${input.destination} Adventure`,
-        overview:
-            creative.overview ||
-            `A ${input.days}-day ${input.travelStyle} trip to ${input.destination} for ${input.travelerType} travelers.`,
-        bestTimeToVisit: creative.bestTimeToVisit || 'Check local seasonal forecasts',
-        whyThisPlan: creative.whyThisPlan?.length
-            ? creative.whyThisPlan
-            : ['100% API-verified venues', 'Opening-hours & route optimized', 'Tailored to your interests'],
-        travelTips: creative.travelTips?.length
-            ? creative.travelTips
-            : ['Pack comfortable walking shoes', 'Carry a reusable water bottle'],
-        localCustoms: creative.localCustoms?.length
-            ? creative.localCustoms
-            : ['Research local customs before your trip'],
-        safetyAdvice: creative.safetyAdvice?.length
-            ? creative.safetyAdvice
-            : ['Stay aware of your surroundings', 'Keep digital copies of travel documents'],
+        title: creative.title || `${input.days} Days in ${destName}`,
+        overview: creative.overview || `A ${input.days}-day ${input.travelStyle} trip to ${dest?.label || destName}.`,
+        bestTimeToVisit: creative.bestTimeToVisit || '',
+        whyThisPlan: creative.whyThisPlan?.length ? creative.whyThisPlan : ['Each day stays in one area to keep travel short'],
+        travelTips: creative.travelTips || [],
+        localCustoms: creative.localCustoms || [],
+        safetyAdvice: creative.safetyAdvice || [],
         budgetTips: creative.budgetTips?.length ? creative.budgetTips : budgetCheck.adjustments,
         realityCheck: {
-            crowds: { level: 'medium', description: 'Expect moderate crowds at top attractions.' },
+            crowds: { level: 'medium', description: 'Popular sights can be busy at midday; go early where possible.' },
             physical: {
                 level: input.travelStyle === 'adventure' ? 'high' : 'medium',
-                description: `This ${input.travelStyle} itinerary involves ${
-                    input.travelStyle === 'relaxed' ? 'light' : 'moderate'
-                } walking.`,
+                description: `This ${input.travelStyle} plan involves ${input.travelStyle === 'relaxed' ? 'light' : 'moderate'} walking.`,
             },
             weather: research.weather
                 ? Object.entries(research.weather)
                       .slice(0, 3)
-                      .map(([dt, w]: [string, any]) => `${dt}: ${w.weather || 'Fair'}, ${w.temp ?? '--'}°C`)
-                : ['Check the live forecast 48h before departure', 'Pack adaptable layers'],
-            physicsCheck: `✅ VERIFIED: Geo-clustering & opening-hours enforced (${
-                auditFixes.length > 0 ? `${auditFixes.length} schedule conflict(s) auto-healed` : '0 temporal conflicts'
-            }${
-                optimizedRoute.intraDayDistanceSavedKm
-                    ? `, saved ${optimizedRoute.intraDayDistanceSavedKm} km intra-day walking`
-                    : ''
-            }).`,
+                      .map(([dt, w]: [string, any]) => `${dt}: ${w.weather || '—'}, ${w.temp ?? '--'}°C`)
+                : ['Check the forecast 48 hours before you go'],
+            // Filled in by the verifier with what was actually checked.
+            physicsCheck: '',
         },
         days,
         budgetBreakdown: {
             totalEstimate:
                 budgetCheck.totalCost > 0
-                    ? `${currSymbol}${budgetCheck.totalCost.toFixed(0)}–${currSymbol}${(
-                          budgetCheck.totalCost * 1.3
-                      ).toFixed(0)} per person for ${input.days} days`
+                    ? `${currSymbol}${budgetCheck.totalCost.toFixed(0)}–${currSymbol}${(budgetCheck.totalCost * 1.3).toFixed(0)} per person for ${input.days} days`
                     : `Estimate based on ${input.budget} budget for ${input.days} days`,
-            savingTips: creative.budgetTips?.length
-                ? creative.budgetTips
-                : ['Book attractions online in advance', 'Use day transit passes'],
+            savingTips: creative.budgetTips?.length ? creative.budgetTips : [],
         },
         esgReport: sustainability.report,
         blackboardState: {
-            truthPool: (input.discoveredVenues || []).slice(0, 40),
-            groundingSource: 'DGIS Grounding-First Truth Pool',
+            truthPool: pool.slice(0, 40).map((v) => ({
+                placeId: v.placeId,
+                name: v.name,
+                address: v.address,
+                lat: v.lat,
+                lng: v.lng,
+                rating: v.rating,
+                totalRatings: v.totalRatings,
+                types: v.types,
+                primaryType: v.primaryType,
+                googleMapsUri: v.googleMapsUri,
+                countryCode: v.countryCode,
+            })),
+            groundingSource: 'Google Places (geofenced) + Wikipedia',
             weather: research.weather,
             currency: research.currency,
             locationCoords: research.locationCoords,
-            temporalAuditFixes: auditFixes,
+            temporalAuditFixes: schedule.auditFixes,
             spatialDistanceSavedKm: optimizedRoute.intraDayDistanceSavedKm || 0,
-            lastVerifiedAt: new Date().toISOString(),
+            lastVerifiedAt: checkedAt,
         },
     };
 
-    if (creative.weatherForecast) (itinerary as any).weatherForecast = creative.weatherForecast;
-    if (flightAnalysis.bestOption) {
-        itinerary.flightInfo = { bestOption: flightAnalysis.bestOption, analysis: flightAnalysis.recommendation };
-    }
+    if (flightAnalysis.bestOption) itinerary.flightInfo = { bestOption: flightAnalysis.bestOption, analysis: flightAnalysis.recommendation };
     if (research.hotels.length > 0) itinerary.hotelInfo = research.hotels;
     if (creative._tokens) itinerary._tokens = creative._tokens;
 
-    // Final Zod boundary validation before delivering output (Thesis Section 4.4)
     const finalCheck = FinalItinerarySchema.safeParse(itinerary);
-    if (!finalCheck.success) {
-        console.warn('[Agent 8: Composer] Final schema validation issues:', finalCheck.error.issues);
-    }
+    if (!finalCheck.success) console.warn('[Agent 8: Composer] Final schema issues:', finalCheck.error.issues.slice(0, 5));
 
-    console.log(
-        `[Agent 8: Composer] Done: "${itinerary.title}", ${itinerary.days.length} days, auto-fixes: ${auditFixes.length}`
-    );
+    console.log(`[Agent 8: Composer] Done: "${itinerary.title}", ${itinerary.days.length} days.`);
     return itinerary;
 }

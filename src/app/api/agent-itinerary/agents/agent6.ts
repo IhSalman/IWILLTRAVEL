@@ -35,26 +35,14 @@ export function routeOptimizationAgent(
         optimized.push(city);
     }
 
-    // 2. Intra-day GPS Nearest-Neighbor + 2-Opt venue ordering
+    // 2. Intra-day GPS Nearest-Neighbor + 2-Opt venue ordering (exact-name lookups only)
+    const venueByLower = new Map<string, any>();
+    for (const v of discoveredVenues || []) if (v?.name) venueByLower.set(String(v.name).toLowerCase(), v);
     const coordLookup = (name: string) => {
-        if (placeDetails?.[name]?.lat && placeDetails?.[name]?.lng) {
-            return placeDetails[name];
-        }
-        const lower = name.toLowerCase();
-        if (placeDetails) {
-            const pKey = Object.keys(placeDetails).find(
-                (k) => k.toLowerCase() === lower || k.toLowerCase().includes(lower) || lower.includes(k.toLowerCase())
-            );
-            if (pKey && placeDetails[pKey].lat) return placeDetails[pKey];
-        }
-        if (Array.isArray(discoveredVenues)) {
-            const found = discoveredVenues.find((v: any) => {
-                const vn = String(v?.name || '').toLowerCase();
-                return vn === lower || vn.includes(lower) || lower.includes(vn);
-            });
-            if (found?.lat && found?.lng) return found;
-        }
-        return undefined;
+        const d = placeDetails?.[name];
+        if (typeof d?.lat === 'number' && typeof d?.lng === 'number') return d;
+        const v = venueByLower.get(name.toLowerCase());
+        return typeof v?.lat === 'number' && typeof v?.lng === 'number' ? v : undefined;
     };
 
     const optimizedDayActivities: Record<number, string[]> = {};
@@ -65,6 +53,11 @@ export function routeOptimizationAgent(
         const { ordered, distanceSavedKm } = optimizeIntraDayActivities(day.activities, coordLookup);
         if (JSON.stringify(ordered) !== JSON.stringify(day.activities)) {
             intraDayChanged = true;
+        }
+        // Keep the place IDs parallel to the reordered names.
+        if (day.activityPlaceIds?.length === day.activities.length) {
+            const idByName = new Map(day.activities.map((n, i) => [n, day.activityPlaceIds![i]] as [string, string]));
+            day.activityPlaceIds = ordered.map((n) => idByName.get(n) || '');
         }
         day.activities = ordered;
         optimizedDayActivities[day.day] = ordered;

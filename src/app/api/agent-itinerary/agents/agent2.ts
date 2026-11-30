@@ -1,265 +1,181 @@
 /**
- * Agent 2: Strategic Planning Agent
- * LLM-powered itinerary skeleton generator with strict geo-clustering,
- * Zod runtime schema enforcement, and self-healing Truth Pool grounding check
- * (Thesis Section 3.4.2 & Section 4.5, Figure 5).
+ * Agent 2: Strategic Planning
+ *
+ * The LLM chooses and orders venues, but only from the verified Truth Pool and
+ * only by venue ID. Venues are pre-grouped into one geographic area per day
+ * (k-means around the destination centre), so a day stays in one part of town.
+ * Everything the LLM returns is re-checked deterministically in groundPlan():
+ * unknown IDs are replaced from that day's area, duplicates removed, thin days
+ * topped up, spread-out days repaired. City and area names come from Google.
  */
 
-import { generateStructuredWithRetry } from '@/utils/ai-config';
+import { generateStructuredWithRetry, type UsageContext } from '@/utils/ai-config';
 import { Agent2LLMOutputSchema } from '../schemas';
 import { resolveTripDayDate } from '@/lib/agents/temporal-scheduler';
-import {
-    areaCandidates,
-    assignClustersToDays,
-    clusterVenues,
-    maxSpreadForTransport,
-    nearestUnused,
-    repairDay,
-} from '@/lib/agents/geo-cluster';
-import type { AgentInput, PlanResult } from '../types';
+import { areaCandidates, assignClustersToDays, clusterVenues, maxSpreadForTransport } from '@/lib/agents/geo-cluster';
+import { groundPlan, indexVenues, ungroundedPicks } from '@/lib/agents/plan-grounding';
+import type { AgentInput, PlanResult, PoolVenue } from '../types';
 
-export async function planningAgent(input: AgentInput): Promise<PlanResult> {
+export async function planningAgent(input: AgentInput, usage?: UsageContext): Promise<PlanResult> {
     console.log('[Agent 2: Planning] Starting skeleton generation...');
 
-    if (!input.destination) return { plan: [], error: 'missing_required_data', details: 'destination is required' };
+    const dest = input.resolvedDestination;
+    if (!dest) return { plan: [], error: 'missing_required_data', details: 'destination was not resolved' };
     if (input.days < 1) return { plan: [], error: 'missing_required_data', details: 'duration_days must be >= 1' };
 
-    const venues = input.discoveredVenues || [];
+    const venues: PoolVenue[] = input.discoveredVenues || [];
+    if (venues.length === 0) {
+        // Never let the LLM invent places when nothing could be verified.
+        return {
+            plan: [],
+            error: 'no_verified_places',
+            details: `No verified places were found in ${dest.label}. Try a nearby larger city.`,
+        };
+    }
 
-    const paceGuide = input.travelStyle === 'relaxed'
-        ? '2-3 activities/day — long visits, leisurely lunch breaks, no rushing'
-        : input.travelStyle === 'adventure'
-        ? '4-5 activities/day — packed schedule with tight transitions'
-        : '3-4 activities/day — balanced mix of depth and variety';
+    const paceGuide =
+        input.travelStyle === 'relaxed'
+            ? '2-3 activities/day — long visits, leisurely lunch breaks, no rushing'
+            : input.travelStyle === 'adventure'
+            ? '4-5 activities/day — packed schedule with tight transitions'
+            : '3-4 activities/day — balanced mix of depth and variety';
 
-    const dayCalendarLines = Array.from({ length: input.days }, (_, idx) => {
-        const { date, weekday } = resolveTripDayDate(input.startDate, idx);
-        return `Day ${idx + 1}: ${weekday}${date ? ` (${date})` : ''}`;
-    }).join(', ');
+    const dates = Array.from({ length: input.days }, (_, idx) => resolveTripDayDate(input.startDate, idx));
+    const dayCalendarLines = dates.map(({ date, weekday }, idx) => `Day ${idx + 1}: ${weekday}${date ? ` (${date})` : ''}`).join(', ');
 
-    // Deterministic geo-clustering: one area per day, so the LLM chooses and
-    // orders within an area instead of guessing geography from names alone.
     const perDay = input.travelStyle === 'relaxed' ? 3 : input.travelStyle === 'adventure' ? 5 : 4;
-    const minPerDay = perDay - 1;
-    const dayAreas = assignClustersToDays(clusterVenues(venues, input.days), input.days, perDay);
-    const clusteredNames = new Set(dayAreas.flatMap((a) => a.venues.map((v) => v.name.toLowerCase())));
-    const unlocatedVenues = venues.filter((v: any) => v?.name && !clusteredNames.has(String(v.name).toLowerCase()));
+    // Never ask for more stops than the pool can supply.
+    const minPerDay = Math.max(1, Math.min(perDay - 1, Math.floor(venues.length / input.days)));
+    const dayAreas = assignClustersToDays(
+        clusterVenues(venues, input.days, 20, { center: dest.center, maxKm: dest.radiusKm }),
+        input.days,
+        perDay,
+    );
 
-    const venueLine = (v: any) => `- ${v.name} (${v.types?.[0] || 'Venue'})`;
-    const venuesContext = !venues.length
-        ? ''
-        : dayAreas.length
-        ? `\nVERIFIED VENUE POOL, GROUPED BY AREA (select activities EXCLUSIVELY from these venues).
-Each day has a recommended area; keep that day's activities inside it so travellers don't cross town.
-${dayAreas
-    .map(
-        (area, i) =>
-            // Small areas are topped up with the nearest venues so every day has enough options.
-            `DAY ${i + 1} AREA (plan ${perDay} activities):\n${areaCandidates(area, venues, perDay + 3)
-                .slice(0, 10)
-                .map(venueLine)
-                .join('\n')}`
-    )
-    .join('\n\n')}${
-              unlocatedVenues.length
-                  ? `\n\nOTHER VERIFIED VENUES (location unknown — use sparingly):\n${unlocatedVenues
-                        .slice(0, 10)
-                        .map(venueLine)
-                        .join('\n')}`
-                  : ''
-          }\n`
-        : `\nVERIFIED VENUE POOL (YOU MUST SELECT ACTIVITIES EXCLUSIVELY FROM THIS VERIFIED POOL):\n${venues
-              .slice(0, 45)
-              .map((v: any) => `- ${v.name} (${v.types?.[0] || 'Venue'}) — ${v.address || input.destination}`)
-              .join('\n')}\n`;
+    const venueLine = (v: PoolVenue) =>
+        `- ${v.vid} – ${v.name} (${(v.primaryType || v.types[0] || 'venue').replace(/_/g, ' ')}${v.rating ? `, ${v.rating}★` : ''})`;
+    const venuesContext = dayAreas.length
+        ? `VERIFIED VENUES, GROUPED BY AREA. Each day has its own area; keep that day's activities inside it.\n${dayAreas
+              .map(
+                  (area, i) =>
+                      `DAY ${i + 1} AREA (plan ${perDay} activities):\n${areaCandidates(area, venues, perDay + 3)
+                          .slice(0, 10)
+                          .map((v) => venueLine(v as PoolVenue))
+                          .join('\n')}`,
+              )
+              .join('\n\n')}`
+        : `VERIFIED VENUES:\n${venues.slice(0, 45).map(venueLine).join('\n')}`;
 
-    const prompt = `You are the world's most precise Strategic Planning Agent. Your output powers a production data-grounded travel system (DGIS).
-
-MISSION: Build a ${input.days}-day itinerary skeleton that is:
-1. GEOGRAPHICALLY FLAWLESS — every activity on a given day must be within the SAME neighborhood or district.
-2. HYPER-SPECIFIC — use exact real place names, not generic descriptions.
-3. GROUNDED — select venues strictly from the VERIFIED VENUE POOL below. Do NOT invent or hallucinate locations.
+    const prompt = `You are a precise travel planner. Build a ${input.days}-day sightseeing skeleton for ${dest.label}.
 
 ${venuesContext}
 
-INPUT:
-- Destination: ${input.destination}
+TRAVELLER:
+- Destination: ${dest.label}
 - Duration: ${input.days} days (${dayCalendarLines})
-- Interests: ${input.interests.join(', ') || 'general sightseeing, local culture, food'}
-- Travel Style: ${input.travelStyle} (${paceGuide})
-- Traveler Type: ${input.travelerType}
-- Budget Level: ${input.budget}
+- Interests: ${input.interests.join(', ') || 'general sightseeing, local culture'}
+- Travel style: ${input.travelStyle} (${paceGuide})
+- Traveller type: ${input.travelerType}
+- Budget: ${input.budget}
 
-OUTPUT SCHEMA (return ONLY this JSON):
+RULES:
+- Use ONLY venue IDs from the lists above (e.g. "V12"). Never write a place that is not listed.
+- Each venue may appear only once in the whole trip.
+- Keep each day inside its own area; order the day's activities in a sensible visiting order.
+- Return exactly ${input.days} day objects numbered 1 to ${input.days}.
+- Do not include restaurants or meals; they are planned separately.
+
+Return ONLY this JSON:
 {
   "plan": [
     {
       "day": 1,
-      "city": "Exact city name",
-      "neighborhood": "Specific district",
-      "neighborhoodDescription": "1 sentence logic",
-      "activities": ["Exact Real Place Name 1", "Exact Real Place Name 2"],
-      "transitNote": "Transit logic"
+      "city": "${dest.name}",
+      "neighborhood": "Area name",
+      "neighborhoodDescription": "One sentence on why this area suits this day",
+      "activities": ["V3", "V7", "V1"],
+      "transitNote": "How to get around this area"
     }
   ],
-  "researchPlan": ["Tasks for Agent 3"]
-}
+  "researchPlan": []
+}`;
 
-STRICT RULES:
-- Return exactly ${input.days} day objects in "plan" (numbered 1 to ${input.days}).
-- If the VERIFIED VENUE POOL is non-empty, every activity name MUST match a venue in the pool.`;
+    const idx = indexVenues(venues);
 
-    const normalizedPool = venues
-        .map((v: any) => String(v?.name || '').toLowerCase().trim())
-        .filter(Boolean);
-
-    const matchesTruthPool = (candidate: string): boolean => {
-        if (normalizedPool.length === 0) return true;
-        const c = candidate.toLowerCase().trim();
-        return normalizedPool.some(
-            (poolName) => poolName === c || poolName.includes(c) || c.includes(poolName)
-        );
-    };
+    // Deterministic plan from the verified areas: used when the LLM cannot produce a valid plan,
+    // so a trip never fails (or falls back to invented places) because of the model.
+    const fallbackPlan = () =>
+        Array.from({ length: input.days }, (_, i) => ({
+            day: i + 1,
+            city: dest.name,
+            neighborhood: '',
+            neighborhoodDescription: '',
+            activities: dayAreas[i] ? areaCandidates(dayAreas[i], venues, perDay).slice(0, perDay).map((v) => (v as PoolVenue).vid) : [],
+            transitNote: '',
+        }));
 
     try {
-        const result = await generateStructuredWithRetry(prompt, Agent2LLMOutputSchema, {
-            role: 'planner',
-            maxRetries: 2,
-            customValidator: (data) => {
-                if (data.plan.length !== input.days) {
-                    return `Expected exactly ${input.days} days in "plan", but received ${data.plan.length}.`;
-                }
-                // Thin days: only enforce when the pool is big enough to fill them.
-                if (venues.length >= input.days * minPerDay) {
+        let llmPlan: { day: number; city?: string; neighborhood?: string; neighborhoodDescription?: string; activities: string[]; transitNote?: string }[];
+        let researchPlan: string[] = [];
+        let tokens: any;
+        let usedFallback = false;
+        try {
+            const result = await generateStructuredWithRetry(prompt, Agent2LLMOutputSchema, {
+                role: 'planner',
+                maxRetries: 2,
+                usage,
+                customValidator: (data) => {
+                    if (data.plan.length !== input.days) {
+                        return `Expected exactly ${input.days} days in "plan", but received ${data.plan.length}.`;
+                    }
                     const thin = data.plan.filter((d) => d.activities.length < minPerDay);
                     if (thin.length) {
-                        return `${thin
-                            .map((d) => `Day ${d.day} has only ${d.activities.length} activities`)
-                            .join('; ')}. Plan ${perDay} activities per day (at least ${minPerDay}), chosen from that day's area.`;
+                        return `${thin.map((d) => `Day ${d.day} has only ${d.activities.length} activities`).join('; ')}. Plan ${perDay} activities per day (at least ${minPerDay}) from that day's area.`;
                     }
-                }
-                if (normalizedPool.length >= Math.min(6, input.days * 2)) {
-                    const ungrounded: string[] = [];
-                    for (const d of data.plan) {
-                        for (const act of d.activities) {
-                            if (!matchesTruthPool(act)) {
-                                ungrounded.push(act);
-                            }
-                        }
+                    const unknown = ungroundedPicks(data.plan, idx);
+                    const total = data.plan.reduce((s, d) => s + d.activities.length, 0);
+                    if (unknown.length > Math.max(1, Math.floor(total * 0.15))) {
+                        return `These are not venue IDs from the lists: ${unknown.slice(0, 5).join(', ')}. Use only IDs like "V12" from the lists.`;
                     }
-                    const totalActs = data.plan.reduce((acc, d) => acc + d.activities.length, 0);
-                    // Require >= 85% match on retry check, then deterministically snap/filter any stragglers
-                    if (ungrounded.length > Math.max(1, Math.floor(totalActs * 0.15))) {
-                        return `These activities are NOT in the VERIFIED VENUE POOL: ${ungrounded
-                            .slice(0, 5)
-                            .join(', ')}. Replace them with exact venue names from the VERIFIED VENUE POOL.`;
-                    }
-                }
-                return null;
-            },
-        });
-
-        // Enrich dates and deterministically snap/replace any remaining ungrounded item from the pool.
-        // Replacements come from the day's own area (nearest unused venue), not just any venue.
-        const usedLower = new Set<string>();
-        const groundedPlan = result.data.plan.map((day, idx) => {
-            const areaCentre = dayAreas[idx]?.centroid;
-            const { date } = resolveTripDayDate(input.startDate, idx);
-            const cleanedActivities = day.activities.map((act) => {
-                if (normalizedPool.length === 0) return act;
-                const exactOrPartial = venues.find((v: any) => {
-                    const vn = String(v?.name || '').toLowerCase().trim();
-                    const cn = act.toLowerCase().trim();
-                    return vn === cn || vn.includes(cn) || cn.includes(vn);
-                });
-                if (exactOrPartial) {
-                    usedLower.add(String(exactOrPartial.name).toLowerCase());
-                    return String(exactOrPartial.name);
-                }
-                // Deterministic replacement from unused Truth Pool venues so 100% grounding holds:
-                // nearest to the day's area when known, otherwise the next unused venue.
-                const fallbackVenue =
-                    (areaCentre ? nearestUnused(areaCentre, venues, usedLower) : null) ||
-                    venues.find((v: any) => v?.name && !usedLower.has(String(v.name).toLowerCase()));
-                if (fallbackVenue) {
-                    usedLower.add(String(fallbackVenue.name).toLowerCase());
-                    return String(fallbackVenue.name);
-                }
-                return act;
+                    return null;
+                },
             });
-
-            return {
-                ...day,
-                day: idx + 1,
-                ...(date ? { date } : {}),
-                activities: cleanedActivities,
-            };
-        });
-
-        // Single-day repair: if a day's stops are spread too far for the chosen transport,
-        // swap the outliers for the nearest unused verified venues. Only that day changes.
-        const byName = new Map<string, any>();
-        for (const v of venues) if (v?.name) byName.set(String(v.name).toLowerCase(), v);
-        const allUsed = new Set(groundedPlan.flatMap((d) => d.activities.map((a) => a.toLowerCase())));
-
-        // Safety net for thin days: top up with the nearest unused verified venues
-        // to that day's area (or its own stops), so no day ends up with 1–2 stops.
-        let toppedUp = 0;
-        for (let i = 0; i < groundedPlan.length; i++) {
-            const day = groundedPlan[i];
-            if (day.activities.length >= minPerDay) continue;
-            const located = day.activities
-                .map((a) => byName.get(a.toLowerCase()))
-                .filter((v: any) => typeof v?.lat === 'number' && typeof v?.lng === 'number');
-            const centre =
-                located.length > 0
-                    ? { lat: located.reduce((s: number, v: any) => s + v.lat, 0) / located.length, lng: located.reduce((s: number, v: any) => s + v.lng, 0) / located.length }
-                    : dayAreas[i]?.centroid;
-            if (!centre) continue;
-            const extra: string[] = [];
-            while (day.activities.length + extra.length < minPerDay) {
-                const v = nearestUnused(centre, venues, allUsed);
-                if (!v) break;
-                allUsed.add(v.name.toLowerCase());
-                extra.push(v.name);
-            }
-            if (extra.length) {
-                groundedPlan[i] = { ...day, activities: [...day.activities, ...extra] };
-                toppedUp += extra.length;
-            }
-        }
-        const maxKm = maxSpreadForTransport(input.transport);
-        let repairedDays = 0;
-        let replacedStops = 0;
-        for (let i = 0; i < groundedPlan.length; i++) {
-            const fix = repairDay({
-                activities: groundedPlan[i].activities,
-                lookup: (n) => byName.get(n.toLowerCase()),
-                pool: venues,
-                used: allUsed,
-                maxKm,
-                areaCentre: dayAreas[i]?.centroid,
-            });
-            if (fix.replaced.length) {
-                groundedPlan[i] = { ...groundedPlan[i], activities: fix.activities };
-                repairedDays++;
-                replacedStops += fix.replaced.length;
-                console.log(
-                    `[Agent 2: Planning] Day ${i + 1} repaired (${fix.spreadBeforeKm.toFixed(1)} → ${fix.spreadAfterKm.toFixed(1)} km):`,
-                    fix.replaced
-                );
-            }
+            llmPlan = result.data.plan;
+            researchPlan = result.data.researchPlan || [];
+            tokens = { ...result.usage, model: result.model };
+        } catch (err: any) {
+            console.warn('[Agent 2: Planning] LLM plan not usable; using the verified-area plan:', err.message);
+            llmPlan = fallbackPlan();
+            usedFallback = true;
         }
 
-        const areaNote = dayAreas.length ? ` across ${new Set(dayAreas.map((a) => a.id)).size} areas` : '';
-        const repairNote =
-            (repairedDays ? `; repaired ${repairedDays} day(s), ${replacedStops} far stop(s) swapped` : '') +
-            (toppedUp ? `; added ${toppedUp} nearby stop(s) to thin days` : '');
+        const { plan, stats } = groundPlan({
+            llmPlan,
+            venues,
+            dayAreas,
+            destination: dest,
+            minPerDay,
+            maxSpreadKm: maxSpreadForTransport(input.transport),
+            dates: dates.map((d) => d.date),
+        });
+
+        const fixes = [
+            stats.replacedUnknown && `${stats.replacedUnknown} unknown pick(s) replaced`,
+            stats.removedDuplicates && `${stats.removedDuplicates} duplicate(s) removed`,
+            stats.toppedUp && `${stats.toppedUp} stop(s) added to thin days`,
+            stats.repairedDays && `${stats.repairedDays} day(s) tightened (${stats.replacedFarStops} far stop(s) swapped)`,
+        ].filter(Boolean);
+        if (fixes.length) console.log('[Agent 2: Planning] Grounding fixes:', fixes.join('; '));
+
+        const areas = new Set(dayAreas.map((a) => a.id)).size;
+        if (usedFallback) fixes.unshift('day order built from verified areas');
         return {
-            plan: groundedPlan,
-            researchPlan: result.data.researchPlan || [],
-            details: `Generated ${groundedPlan.length} schema-verified days (${result.attempts} attempt(s)) from ${venues.length} verified spots${areaNote}${repairNote}.`,
-            _tokens: result.usage,
+            plan,
+            researchPlan,
+            details: `Planned ${plan.length} days from ${venues.length} verified places in ${dest.label}${areas ? ` across ${areas} areas` : ''}${
+                fixes.length ? `; ${fixes.join('; ')}` : ''
+            }.`,
+            _tokens: tokens,
         };
     } catch (error: any) {
         console.error('[Agent 2: Planning] Error:', error);

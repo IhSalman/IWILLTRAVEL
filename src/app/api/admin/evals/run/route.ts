@@ -29,8 +29,13 @@ async function runOne(trip: EvalTrip, runId: string, startDate: string, model: s
     const t0 = Date.now();
     const supabase = createAdminClient();
     try {
-        const result = await executeItineraryPipeline({ ...trip.input, startDate }, undefined, { userId: null });
-        const metrics = computeItineraryMetrics(result.itinerary, trip.input.days);
+        const result = await executeItineraryPipeline({ ...trip.input, startDate }, undefined, { userId: null, featurePrefix: 'eval:' });
+        const destCountry = result.itinerary.blackboardState?.destination?.countryCode;
+        const metrics = {
+            ...computeItineraryMetrics(result.itinerary, trip.input.days),
+            destination: result.itinerary.blackboardState?.destination?.label,
+            ...(trip.expectCountry ? { expectedCountryOk: destCountry === trip.expectCountry } : {}),
+        };
         const row = {
             run_id: runId,
             trip_key: trip.key,
@@ -97,6 +102,13 @@ async function runEvals(trips: EvalTrip[]) {
         summary: {
             groundingRate: avg((m) => m.groundingRate),
             verifiedDetailsRate: avg((m) => m.verifiedDetailsRate),
+            placeIdCoverage: avg((m) => m.placeIdCoverage),
+            // Hard targets: both must be 0.
+            wrongCountryStops: ok.reduce((s, r) => s + (r.metrics.wrongCountryStops || 0), 0),
+            outOfBoundsStops: ok.reduce((s, r) => s + (r.metrics.outOfBoundsStops || 0), 0),
+            wrongDestinationCountry: ok.filter((r) => r.metrics.expectedCountryOk === false).map((r) => r.trip_key),
+            mealsNearStopRate: avg((m) => m.mealsNearStopRate ?? 0),
+            routeLineCoverage: avg((m) => m.routeLineCoverage ?? 0),
             closedConflicts: ok.reduce((s, r) => s + r.metrics.closedConflicts, 0),
             avgDaySpreadKm: avg((m) => m.avgDaySpreadKm),
             avgSeconds: ok.length ? Math.round(ok.reduce((s, r) => s + r.total_ms, 0) / ok.length / 1000) : null,

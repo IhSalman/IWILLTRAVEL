@@ -40,15 +40,17 @@ export const SUPPORTED_MODELS = [
 export type SupportedModel = typeof SUPPORTED_MODELS[number];
 
 // ─── Pricing Matrix ($ per 1M tokens) ─────────────────────────────────────────
+// Checked against openrouter.ai/api/v1/models on 2026-11-27. Direct Gemini API
+// list prices match OpenRouter's pass-through prices for these models.
 
 export const MODEL_PRICING: Record<string, { input: number; output: number; thinking?: number }> = {
-    'gemini-pro-latest':             { input: 1.25,  output: 10.00 },
-    'gemini-flash-latest':           { input: 0.15,  output: 0.60  },
-    'gemini-2.5-flash':              { input: 0.10,  output: 0.40  },
-    'gemini-2.5-pro':                { input: 1.25,  output: 5.00  },
-    'google/gemma-4-31b-it':         { input: 0.30,  output: 1.20  },
-    'google/gemma-4-26b-a4b-it':     { input: 0.20,  output: 0.80  },
-    'google/gemma-4-26b-a4b':        { input: 0.20,  output: 0.80  },
+    'gemini-pro-latest':             { input: 2.00,  output: 10.00 },
+    'gemini-flash-latest':           { input: 1.50,  output: 7.50  },
+    'gemini-2.5-flash':              { input: 0.30,  output: 2.50  },
+    'gemini-2.5-pro':                { input: 1.25,  output: 10.00 },
+    'google/gemma-4-31b-it':         { input: 0.20,  output: 0.40  },
+    'google/gemma-4-26b-a4b-it':     { input: 0.076, output: 0.255 },
+    'google/gemma-4-26b-a4b':        { input: 0.076, output: 0.255 },
     'google/gemma-4-31b-it:free':    { input: 0.00,  output: 0.00  },
     'google/gemma-4-26b-a4b-it:free':{ input: 0.00,  output: 0.00  },
 };
@@ -147,37 +149,106 @@ export async function getTieredModel(role: 'creative' | 'analytical' | 'planner'
 // ─── LLM Execution ────────────────────────────────────────────────────────────
 
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import { after } from 'next/server';
+
+type TokenUsage = { inputTokens: number; outputTokens: number; totalTokens: number };
+const ZERO_USAGE: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+
+/**
+ * Who/what an LLM call is for. When passed, the wrapper logs the call to
+ * `ai_usage_logs` itself, with the model that actually answered. Callers must
+ * not also call `logAiUsage` for the same call.
+ */
+export interface UsageContext {
+    userId?: string | null;
+    /** e.g. 'chat', 'translate', 'itinerary-plan'. */
+    feature: string;
+    /** Groups several calls into one logical request (e.g. one itinerary run). */
+    requestId?: string;
+    requestData?: Record<string, unknown>;
+}
+
+function providerOf(model: string): string {
+    return model.includes('/') ? 'openrouter' : 'gemini';
+}
+
+/** Run after the response when inside a request, otherwise just run it now. */
+function runInBackground(task: () => Promise<void>): Promise<void> {
+    try {
+        after(task);
+        return Promise.resolve();
+    } catch {
+        return task();
+    }
+}
+
+function recordUsage(
+    ctx: UsageContext | undefined,
+    r: { model: string; usage: TokenUsage; latencyMs: number; success: boolean; fellBack?: boolean; error?: string },
+): Promise<void> {
+    if (!ctx) return Promise.resolve();
+    return runInBackground(() =>
+        logAiUsage({
+            userId: ctx.userId,
+            featureType: ctx.feature,
+            inputTokens: r.usage.inputTokens,
+            outputTokens: r.usage.outputTokens,
+            totalTokens: r.usage.totalTokens || r.usage.inputTokens + r.usage.outputTokens,
+            model: r.model,
+            provider: providerOf(r.model),
+            latencyMs: r.latencyMs,
+            success: r.success,
+            fellBack: r.fellBack,
+            requestId: ctx.requestId,
+            requestData: r.error ? { ...(ctx.requestData || {}), error: r.error.slice(0, 300) } : ctx.requestData,
+        }),
+    );
+}
+
+function fromOpenRouterUsage(u: any): TokenUsage {
+    const inputTokens = u?.prompt_tokens || 0;
+    const outputTokens = u?.completion_tokens || 0;
+    return { inputTokens, outputTokens, totalTokens: u?.total_tokens || inputTokens + outputTokens };
+}
+
+type GenerateOptions = {
+    model?: string;
+    role?: 'creative' | 'analytical' | 'planner';
+    json?: boolean;
+    /** Constrain output to this JSON Schema where the provider supports it (OpenRouter json_schema). */
+    jsonSchema?: { name: string; schema: Record<string, unknown> };
+    systemInstruction?: string;
+    image?: { mimeType: string; data: string }; // base64
+    modalities?: ('TEXT' | 'AUDIO')[];
+    speechConfig?: { voiceName: string };
+    /** Log this call to ai_usage_logs. */
+    usage?: UsageContext;
+};
+
+type GenerateResult = { text: string; usage: TokenUsage; model: string; audio?: string };
 
 /**
  * Universal LLM generator with OpenRouter -> Gemini fallback.
  */
 export async function generateContent(
     promptOrMessages: string | { role: string; content: string }[],
-    options: {
-        model?: string;
-        role?: 'creative' | 'analytical' | 'planner';
-        json?: boolean;
-        /** Constrain output to this JSON Schema where the provider supports it (OpenRouter json_schema). */
-        jsonSchema?: { name: string; schema: Record<string, unknown> };
-        systemInstruction?: string;
-        image?: { mimeType: string; data: string }; // base64
-        modalities?: ('TEXT' | 'AUDIO')[];
-        speechConfig?: { voiceName: string };
-    } = {}
-): Promise<{ text: string; usage: { inputTokens: number; outputTokens: number; totalTokens: number }; model: string; audio?: string }> {
-    const messages = typeof promptOrMessages === 'string' 
+    options: GenerateOptions = {}
+): Promise<GenerateResult> {
+    const messages = typeof promptOrMessages === 'string'
         ? [{ role: 'user', content: promptOrMessages }]
         : promptOrMessages;
-    
+
     const modelName = options.model || await getTieredModel(options.role || 'creative');
     const isOpenRouter = modelName.includes('/');
+    let fellBack = false;
 
     // 1. Try OpenRouter if applicable
     if (isOpenRouter && process.env.OPENROUTER_API_KEY) {
+        const started = Date.now();
         try {
             console.log(`[LLM] Attempting OpenRouter call with ${modelName}...`);
-            
-            let openRouterMessages: any[] = options.systemInstruction 
+
+            let openRouterMessages: any[] = options.systemInstruction
                 ? [{ role: 'system', content: options.systemInstruction }, ...messages]
                 : messages;
 
@@ -235,17 +306,20 @@ export async function generateContent(
             }
 
             const data = await response.json();
+            const usage = fromOpenRouterUsage(data.usage);
+            await recordUsage(options.usage, { model: modelName, usage, latencyMs: Date.now() - started, success: true });
             return {
                 text: data.choices[0].message.content,
-                usage: {
-                    inputTokens: data.usage?.prompt_tokens || 0,
-                    outputTokens: data.usage?.completion_tokens || 0,
-                    totalTokens: data.usage?.total_tokens || 0
-                },
+                usage,
                 model: modelName
             };
         } catch (error) {
             console.warn(`[LLM] OpenRouter failed, falling back to Gemini:`, error);
+            fellBack = true;
+            await recordUsage(options.usage, {
+                model: modelName, usage: ZERO_USAGE, latencyMs: Date.now() - started, success: false,
+                error: error instanceof Error ? error.message : String(error),
+            });
             // Fall through to Gemini logic
         }
     }
@@ -255,75 +329,86 @@ export async function generateContent(
         ? (process.env.GEMINI_MODEL_FLASH || 'gemini-2.5-flash')
         : (process.env.GEMINI_MODEL_PRO || process.env.GEMINI_MODEL || 'gemini-2.5-flash');
     console.log(`[LLM] Using Gemini (${geminiModel})...`);
-    
-    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
-    const model = genAI.getGenerativeModel({
-        model: geminiModel,
-        systemInstruction: options.systemInstruction,
-    }, {
-        apiVersion: 'v1beta'
-    });
+    const geminiStarted = Date.now();
 
-    const chat = model.startChat({
-        history: messages.slice(0, -1).map(m => ({
-            role: m.role === 'user' ? 'user' : 'model',
-            parts: [{ text: m.content }],
-        })),
-    });
+    try {
+        const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
+        const model = genAI.getGenerativeModel({
+            model: geminiModel,
+            systemInstruction: options.systemInstruction,
+        }, {
+            apiVersion: 'v1beta'
+        });
 
-    const lastMessage = messages[messages.length - 1].content;
-    let result;
+        const chat = model.startChat({
+            history: messages.slice(0, -1).map(m => ({
+                role: m.role === 'user' ? 'user' : 'model',
+                parts: [{ text: m.content }],
+            })),
+        });
 
-    const generationConfig: any = {};
-    if (options.json || options.jsonSchema) generationConfig.responseMimeType = 'application/json';
-    if (options.modalities) generationConfig.responseModalities = options.modalities;
-    if (options.speechConfig) {
-        generationConfig.speechConfig = {
-            voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: options.speechConfig.voiceName },
-            },
+        const lastMessage = messages[messages.length - 1].content;
+        let result;
+
+        const generationConfig: any = {};
+        if (options.json || options.jsonSchema) generationConfig.responseMimeType = 'application/json';
+        if (options.modalities) generationConfig.responseModalities = options.modalities;
+        if (options.speechConfig) {
+            generationConfig.speechConfig = {
+                voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName: options.speechConfig.voiceName },
+                },
+            };
+        }
+
+        if (options.image) {
+            result = await model.generateContent({
+                contents: [{ role: 'user', parts: [
+                    { inlineData: { mimeType: options.image.mimeType, data: options.image.data } },
+                    { text: lastMessage }
+                ]}],
+                generationConfig
+            });
+        } else {
+            result = await model.generateContent({
+                contents: chat.params?.history
+                    ? [...(chat.params.history as any), { role: 'user', parts: [{ text: lastMessage }] }]
+                    : [{ role: 'user', parts: [{ text: lastMessage }] }],
+                generationConfig
+            });
+        }
+
+        const usage = extractTokens(result.response);
+        const text = result.response.text?.() || '';
+
+        // Extract audio if present
+        let audio: string | undefined;
+        if (options.modalities?.includes('AUDIO')) {
+            const candidate = result.response.candidates?.[0];
+            const audioPart = candidate?.content?.parts?.find((p: any) => p.inlineData?.data);
+            audio = audioPart?.inlineData?.data;
+        }
+
+        await recordUsage(options.usage, { model: geminiModel, usage, latencyMs: Date.now() - geminiStarted, success: true, fellBack });
+        return {
+            text,
+            usage,
+            model: geminiModel,
+            audio
         };
-    }
-
-    if (options.image) {
-        result = await model.generateContent({
-            contents: [{ role: 'user', parts: [
-                { inlineData: { mimeType: options.image.mimeType, data: options.image.data } },
-                { text: lastMessage }
-            ]}],
-            generationConfig
+    } catch (error) {
+        await recordUsage(options.usage, {
+            model: geminiModel, usage: ZERO_USAGE, latencyMs: Date.now() - geminiStarted, success: false, fellBack,
+            error: error instanceof Error ? error.message : String(error),
         });
-    } else {
-        result = await model.generateContent({
-            contents: chat.params?.history 
-                ? [...(chat.params.history as any), { role: 'user', parts: [{ text: lastMessage }] }]
-                : [{ role: 'user', parts: [{ text: lastMessage }] }],
-            generationConfig
-        });
+        throw error;
     }
-    
-    const usage = extractTokens(result.response);
-    const text = result.response.text?.() || '';
-    
-    // Extract audio if present
-    let audio: string | undefined;
-    if (options.modalities?.includes('AUDIO')) {
-        const candidate = result.response.candidates?.[0];
-        const audioPart = candidate?.content?.parts?.find((p: any) => p.inlineData?.data);
-        audio = audioPart?.inlineData?.data;
-    }
-
-    return {
-        text,
-        usage,
-        model: geminiModel,
-        audio
-    };
 }
 
 /**
  * Structured LLM generator with Zod runtime validation and self-healing retry loop
  * (Thesis Section 4.5, Figure 5: Error-Feedback Regeneration Loop).
+ * With `usage`, every attempt is logged as its own row.
  */
 export async function generateStructuredWithRetry<T>(
     prompt: string,
@@ -334,10 +419,11 @@ export async function generateStructuredWithRetry<T>(
         systemInstruction?: string;
         maxRetries?: number;
         customValidator?: (data: T) => string | null;
+        usage?: UsageContext;
     } = {}
 ): Promise<{
     data: T;
-    usage: { inputTokens: number; outputTokens: number; totalTokens: number };
+    usage: TokenUsage;
     model: string;
     attempts: number;
 }> {
@@ -360,6 +446,9 @@ export async function generateStructuredWithRetry<T>(
             json: true,
             ...(modelSchema ? { jsonSchema: { name: 'structured_output', schema: modelSchema } } : {}),
             systemInstruction: options.systemInstruction,
+            usage: options.usage
+                ? { ...options.usage, requestData: { ...(options.usage.requestData || {}), attempt } }
+                : undefined,
         });
 
         lastModel = res.model;
@@ -429,7 +518,8 @@ export async function generateStructuredWithRetry<T>(
 
 /**
  * Universal LLM streamer with OpenRouter -> Gemini fallback.
- * Returns a ReadableStream of text chunks.
+ * Returns a ReadableStream of text chunks. With `usage`, the call is logged
+ * once the stream finishes.
  */
 export async function streamContent(
     promptOrMessages: string | { role: string; content: string }[],
@@ -437,17 +527,20 @@ export async function streamContent(
         model?: string;
         role?: 'creative' | 'analytical';
         systemInstruction?: string;
+        usage?: UsageContext;
     } = {}
-): Promise<{ stream: ReadableStream; model: string; getUsage: () => Promise<{ inputTokens: number; outputTokens: number; totalTokens: number }> }> {
-    const messages = typeof promptOrMessages === 'string' 
+): Promise<{ stream: ReadableStream; model: string; getUsage: () => Promise<TokenUsage> }> {
+    const messages = typeof promptOrMessages === 'string'
         ? [{ role: 'user', content: promptOrMessages }]
         : promptOrMessages;
 
     const modelName = options.model || await getTieredModel(options.role || 'creative');
     const isOpenRouter = modelName.includes('/');
+    let fellBack = false;
 
     // 1. Try OpenRouter Streaming
     if (isOpenRouter && process.env.OPENROUTER_API_KEY) {
+        const started = Date.now();
         try {
             console.log(`[LLM] Attempting OpenRouter Stream with ${modelName}...`);
             const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -458,10 +551,11 @@ export async function streamContent(
                 },
                 body: JSON.stringify({
                     model: modelName,
-                    messages: options.systemInstruction 
+                    messages: options.systemInstruction
                         ? [{ role: 'system', content: options.systemInstruction }, ...messages]
                         : messages,
                     stream: true,
+                    stream_options: { include_usage: true },
                 }),
             });
 
@@ -470,47 +564,66 @@ export async function streamContent(
             const reader = response.body?.getReader();
             const encoder = new TextEncoder();
             const decoder = new TextDecoder();
-            
-            let usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+
+            let usage: TokenUsage = { ...ZERO_USAGE };
+            let resolveUsage: (u: TokenUsage) => void = () => {};
+            const usageDone = new Promise<TokenUsage>((r) => { resolveUsage = r; });
+
+            const handleLine = (line: string, controller: ReadableStreamDefaultController) => {
+                const trimmed = line.trim();
+                if (!trimmed.startsWith('data:')) return;
+                const dataStr = trimmed.slice(5).trim();
+                if (!dataStr || dataStr === '[DONE]') return;
+                try {
+                    const data = JSON.parse(dataStr);
+                    const text = data.choices?.[0]?.delta?.content || '';
+                    if (text) controller.enqueue(encoder.encode(text));
+                    if (data.usage) usage = fromOpenRouterUsage(data.usage);
+                } catch { /* keep-alive or partial line */ }
+            };
 
             const stream = new ReadableStream({
                 async start(controller) {
-                    if (!reader) return controller.close();
+                    if (!reader) { resolveUsage(usage); return controller.close(); }
+                    let buffer = '';
+                    let ok = true;
                     try {
                         while (true) {
                             const { done, value } = await reader.read();
                             if (done) break;
-                            const chunk = decoder.decode(value);
-                            const lines = chunk.split('\n').filter(l => l.trim().startsWith('data: '));
-                            for (const line of lines) {
-                                const dataStr = line.replace('data: ', '').trim();
-                                if (dataStr === '[DONE]') continue;
-                                try {
-                                    const data = JSON.parse(dataStr);
-                                    const text = data.choices[0]?.delta?.content || '';
-                                    if (text) controller.enqueue(encoder.encode(text));
-                                    if (data.usage) usage = { 
-                                        inputTokens: data.usage.prompt_tokens, 
-                                        outputTokens: data.usage.completion_tokens, 
-                                        totalTokens: data.usage.total_tokens 
-                                    };
-                                } catch {}
-                            }
+                            // SSE events can be split across reads: only parse complete lines.
+                            buffer += decoder.decode(value, { stream: true });
+                            const lines = buffer.split('\n');
+                            buffer = lines.pop() ?? '';
+                            for (const line of lines) handleLine(line, controller);
                         }
+                        buffer += decoder.decode();
+                        if (buffer) handleLine(buffer, controller);
+                    } catch (err) {
+                        ok = false;
+                        console.error('[LLM] OpenRouter stream interrupted:', err);
                     } finally {
                         controller.close();
+                        resolveUsage(usage);
+                        await recordUsage(options.usage, { model: modelName, usage, latencyMs: Date.now() - started, success: ok });
                     }
                 }
             });
 
-            return { stream, model: modelName, getUsage: async () => usage };
+            return { stream, model: modelName, getUsage: () => usageDone };
         } catch (err) {
             console.error(`[LLM] OpenRouter Stream failed, falling back to Gemini:`, err);
+            fellBack = true;
+            await recordUsage(options.usage, {
+                model: modelName, usage: ZERO_USAGE, latencyMs: Date.now() - started, success: false,
+                error: err instanceof Error ? err.message : String(err),
+            });
         }
     }
 
     // 2. Gemini Fallback Streaming
     const geminiModel = options.role === 'analytical' ? 'gemini-flash-latest' : 'gemini-pro-latest';
+    const geminiStarted = Date.now();
     const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
     const model = genAI.getGenerativeModel({
         model: geminiModel,
@@ -525,23 +638,42 @@ export async function streamContent(
     });
 
     const lastMessage = messages[messages.length - 1].content;
-    const result = await chat.sendMessageStream(lastMessage);
+    let result;
+    try {
+        result = await chat.sendMessageStream(lastMessage);
+    } catch (err) {
+        await recordUsage(options.usage, {
+            model: geminiModel, usage: ZERO_USAGE, latencyMs: Date.now() - geminiStarted, success: false, fellBack,
+            error: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
+    }
     const encoder = new TextEncoder();
+    const usagePromise = result.response.then(extractTokens).catch(() => ({ ...ZERO_USAGE }));
 
     const stream = new ReadableStream({
         async start(controller) {
-            for await (const chunk of result.stream) {
-                const text = chunk.text();
-                if (text) controller.enqueue(encoder.encode(text));
+            let ok = true;
+            try {
+                for await (const chunk of result.stream) {
+                    const text = chunk.text();
+                    if (text) controller.enqueue(encoder.encode(text));
+                }
+            } catch (err) {
+                ok = false;
+                console.error('[LLM] Gemini stream interrupted:', err);
+            } finally {
+                controller.close();
+                const usage = await usagePromise;
+                await recordUsage(options.usage, { model: geminiModel, usage, latencyMs: Date.now() - geminiStarted, success: ok, fellBack });
             }
-            controller.close();
         }
     });
 
-    return { 
-        stream, 
-        model: geminiModel, 
-        getUsage: async () => extractTokens(await result.response) 
+    return {
+        stream,
+        model: geminiModel,
+        getUsage: () => usagePromise,
     };
 }
 
@@ -586,15 +718,24 @@ interface LogUsageParams {
     outputTokens: number;
     totalTokens: number;
     model: string;
+    provider?: string;
+    latencyMs?: number;
+    success?: boolean;
+    fellBack?: boolean;
+    requestId?: string;
     requestData?: Record<string, unknown>;
 }
 
 /**
  * Log AI token usage to `ai_usage_logs` with accurate cost calculation.
- * Uses admin client to bypass RLS.
+ * Uses admin client to bypass RLS. Prefer passing `usage` to generateContent /
+ * streamContent instead of calling this directly.
  */
 export async function logAiUsage(params: LogUsageParams): Promise<void> {
     try {
+        if (!MODEL_PRICING[params.model]) {
+            console.warn(`[AI Config] No pricing for model "${params.model}"; cost uses the default rate.`);
+        }
         const costEstimate = calculateCost(params.model, params.inputTokens, params.outputTokens);
         const supabase = createAdminClient();
 
@@ -608,13 +749,18 @@ export async function logAiUsage(params: LogUsageParams): Promise<void> {
             input_tokens: params.inputTokens,
             output_tokens: params.outputTokens,
             model_used: params.model,
+            provider: params.provider ?? (params.model.includes('/') ? 'openrouter' : 'gemini'),
+            latency_ms: params.latencyMs != null ? Math.round(params.latencyMs) : null,
+            success: params.success ?? true,
+            fell_back: params.fellBack ?? false,
+            request_id: params.requestId ?? null,
             cost_estimate: costEstimate,
             request_data: params.requestData || {},
         });
 
         if (error) {
             console.error('[AI Config] Usage log insert failed:', error.message);
-        } else {
+        } else if (process.env.NODE_ENV !== 'production') {
             console.log(`[AI Config] Logged ${params.totalTokens} tokens ($${costEstimate.toFixed(6)}) for ${params.featureType}`);
         }
     } catch (err) {

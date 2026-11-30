@@ -157,7 +157,12 @@ function buildStop(a: any, i: number, day: any, city: string): PdfStop {
         rating: typeof a?.rating === 'number' && a.rating > 0 ? a.rating : undefined,
         totalRatings: typeof a?.totalRatings === 'number' && a.totalRatings > 0 ? a.totalRatings : undefined,
         address: clean(a?.address) || undefined,
-        mapsUrl: mapsSearchUrl(title, clean(a?.address) || city),
+        mapsUrl: isHttpUrl(a?.googleMapsUri)
+            ? a.googleMapsUri
+            : a?.placeId
+            ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(title)}&query_place_id=${a.placeId}`
+            : mapsSearchUrl(title, clean(a?.address) || city),
+        placeId: typeof a?.placeId === 'string' ? a.placeId : undefined,
         hoursToday: hours.text,
         closedToday: hours.closed,
         duration: clamp(clean(a?.duration), 60),
@@ -166,13 +171,34 @@ function buildStop(a: any, i: number, day: any, city: string): PdfStop {
         description: clamp(description, 430),
         highlights: list(a?.highlights, 3),
         tip: clamp(clean(a?.tip), 220),
-        mealNearby: clamp(clean(a?.mealNearby), 150),
+        // AI-written restaurant tips are not printed; the day's verified meals are listed instead.
         accessibility: clamp(clean(a?.accessibilityNote), 150),
-        verified: a?.source === 'Google Maps',
+        verified: a?.verification ? a.verification.status === 'verified' : a?.source === 'Google Maps',
         photoUrl: typeof a?.photoUrl === 'string' ? a.photoUrl : null,
         lat: typeof a?.lat === 'number' ? a.lat : undefined,
         lng: typeof a?.lng === 'number' ? a.lng : undefined,
     };
+}
+
+/** The day's verified lunch and dinner, with time, distance and opening status. */
+function mealLinks(meals: any): PdfLink[] {
+    return [meals?.lunch, meals?.dinner]
+        .filter((m: any) => m?.name && (isHttpUrl(m.googleMapsUri) || m.placeId))
+        .map((m: any) => ({
+            label: `${m.kind === 'dinner' ? 'Dinner' : 'Lunch'} · ${clean(m.name)}`,
+            url: isHttpUrl(m.googleMapsUri)
+                ? m.googleMapsUri
+                : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(m.name)}&query_place_id=${m.placeId}`,
+            note: [
+                clean(m.time),
+                `${m.walkMinutes} min walk from ${clean(m.anchorName)}`,
+                typeof m.rating === 'number' && m.rating > 0 ? `${m.rating.toFixed(1)} / 5` : '',
+                m.openAtMealTime ? 'open then' : 'hours not listed',
+                clean(m.dietaryNote),
+            ]
+                .filter(Boolean)
+                .join(' · '),
+        }));
 }
 
 function links(v: unknown, max = 6): PdfLink[] {
@@ -219,7 +245,7 @@ export function buildItineraryPdfModel(input: BuildPdfInput): ItineraryPdfModel 
             const a = raw[i] || {};
             const minutes = typeof a.transitToNextMinutes === 'number' ? a.transitToNextMinutes : undefined;
             const km = typeof a.transitToNextKm === 'number' ? a.transitToNextKm : undefined;
-            const mode = a.transitToNextMode || transportMode;
+            const mode = a.transitToNextMode || d?.route?.mode || transportMode;
             if (minutes) totalMin += minutes;
             if (km) totalKm += km;
             s.transitNext = { minutes, km, mode, url: directionsUrl(s, next, mode) };
@@ -237,8 +263,11 @@ export function buildItineraryPdfModel(input: BuildPdfInput): ItineraryPdfModel 
             stops,
             totalTransitMinutes: totalMin,
             totalKm: Math.round(totalKm * 10) / 10,
-            routeUrl: dayRouteUrl(stops, transportMode),
-            eat: links(d?.dayResources?.whereToEat),
+            routeUrl: dayRouteUrl(stops, d?.route?.mode || transportMode),
+            routePolylines: Array.isArray(d?.route?.legs)
+                ? d.route.legs.map((l: any) => l?.polyline).filter((p: unknown): p is string => typeof p === 'string' && p.length > 0)
+                : undefined,
+            eat: d?.meals ? mealLinks(d.meals) : links(d?.dayResources?.whereToEat),
             more: links(d?.dayResources?.experiences),
             transportTip: clean(d?.dayResources?.transportTip) || undefined,
         };

@@ -13,6 +13,7 @@ import { z } from 'zod';
 import { requireAuth } from '@/utils/auth';
 import { createAdminClient } from '@/utils/supabase/admin';
 import { getCache } from '@/utils/cache';
+import { trackCall } from '@/lib/usage/api-usage';
 
 const ConfirmBookingSchema = z.object({
     bookingId: z.string().uuid(),
@@ -128,7 +129,7 @@ export async function POST(req: Request) {
                 const [givenName, ...restName] = passengerDetails.fullName.trim().split(/\s+/);
                 const familyName = restName.join(' ') || 'Traveler';
 
-                const order = await duffel.orders.create({
+                const order = await trackCall('duffel', 'orders.create', () => duffel.orders.create({
                     type: 'instant',
                     selected_offers: [quote.offer_id],
                     payments: [
@@ -150,7 +151,7 @@ export async function POST(req: Request) {
                             gender: 'm',
                         } as any,
                     ],
-                });
+                }));
                 providerReference = order.data.booking_reference || order.data.id;
             }
 

@@ -1,8 +1,19 @@
 'use client';
 
-import React from 'react';
-import { Hotel, Star, MapPin, ExternalLink, Wifi, Coffee, Dumbbell, Waves, Info, TrendingDown, SparklesIcon } from 'lucide-react';
+import React, { useMemo } from 'react';
+import { Hotel, Star, MapPin, ExternalLink, Wifi, Coffee, Dumbbell, Waves, Info, TrendingDown, SparklesIcon, Search, ArrowRight } from 'lucide-react';
+import { Link } from '@/i18n/routing';
 import type { Hotel as HotelType } from '@/app/api/agent-itinerary/types';
+import type { HotelOption } from '@/lib/travel-search/types';
+import { analyzeHotels } from '@/lib/travel-search/analyze';
+import { HotelResults } from '@/components/travel-search/HotelResults';
+
+/** Pre-filled /hotel-search link for this trip. */
+function searchHref(destination?: string, checkIn?: string, checkOut?: string): string | null {
+    if (!destination || !checkIn || !checkOut) return null;
+    const q = new URLSearchParams({ dest: destination, in: checkIn.slice(0, 10), out: checkOut.slice(0, 10) });
+    return `/hotel-search?${q}`;
+}
 
 interface Props {
     hotels: HotelType[];
@@ -34,6 +45,24 @@ const AMENITY_ICONS: Record<string, React.ReactNode> = {
 };
 
 export default function HotelAnalysisTab({ hotels, destination, checkIn, checkOut }: Props) {
+    const href = searchHref(destination, checkIn, checkOut);
+    const options = useMemo(() => (hotels || []).map((h) => h.option).filter((o): o is HotelOption => !!o), [hotels]);
+    const currency = options[0]?.currency || 'USD';
+    const analysis = useMemo(() => analyzeHotels(options, { currency }), [options, currency]);
+
+    if (options.length > 0) {
+        return (
+            <div className="space-y-4">
+                <HotelResults options={options} analysis={analysis} currency={currency} limit={5} seeAllHref={href || undefined} showFilters={false} />
+                {href && (
+                    <Link href={href} className="inline-flex items-center gap-1.5 text-sm text-sky-300 hover:text-sky-200">
+                        Filter, sort or see every hotel <ArrowRight className="h-4 w-4" />
+                    </Link>
+                )}
+            </div>
+        );
+    }
+
     if (!hotels || hotels.length === 0) {
         return (
             <div className="flex flex-col items-center justify-center py-16 text-center">
@@ -45,15 +74,11 @@ export default function HotelAnalysisTab({ hotels, destination, checkIn, checkOu
                     Enable <strong className="text-white/50">Hotel Search</strong> in Step 8 to get curated accommodation options for your trip.
                 </p>
                 <div className="flex flex-wrap gap-3 justify-center">
-                    <a href={`https://www.booking.com/searchresults.html?ss=${encodeURIComponent(destination || 'your destination')}`}
-                        target="_blank" rel="noreferrer"
-                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-700 text-white text-sm font-bold hover:bg-blue-800 transition-colors">
-                        <ExternalLink className="h-4 w-4" /> Search Booking.com
-                    </a>
-                    <a href="https://www.airbnb.com" target="_blank" rel="noreferrer"
-                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-rose-500 text-white text-sm font-bold hover:bg-rose-600 transition-colors">
-                        <ExternalLink className="h-4 w-4" /> Search Airbnb
-                    </a>
+                    {href && (
+                        <Link href={href} className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-sky-600 text-white text-sm font-bold hover:bg-sky-700 transition-colors">
+                            <Search className="h-4 w-4" /> Search real hotel prices
+                        </Link>
+                    )}
                 </div>
             </div>
         );
@@ -72,8 +97,13 @@ export default function HotelAnalysisTab({ hotels, destination, checkIn, checkOu
                     <div>
                         <p className="text-amber-400 font-semibold text-sm">Price Estimates</p>
                         <p className="text-amber-400/70 text-xs mt-0.5 leading-relaxed">
-                            These are price estimates for your travel dates. Click <strong>"Book Now"</strong> on any option to see live availability and confirmed rates on booking platforms.
+                            We couldn't load live rates for this trip, so these are rough estimates. Search real hotels to compare actual prices.
                         </p>
+                        {href && (
+                            <Link href={href} className="mt-3 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-sky-600 text-white text-xs font-bold hover:bg-sky-700 transition-colors">
+                                <Search className="h-3.5 w-3.5" /> Search real hotel prices
+                            </Link>
+                        )}
                     </div>
                 </div>
             )}

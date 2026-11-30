@@ -24,6 +24,7 @@ export const DiscoveryResultSchema = z.object({
     source: z.string(),
     timestamp: z.string(),
     error: z.string().optional(),
+    rejected: z.record(z.string(), z.number()).optional(),
 });
 
 // ─── AGENT 2: PLANNING ───────────────────────────────────────────────────────
@@ -35,6 +36,7 @@ export const PlanDaySchema = z.object({
     neighborhood: z.string().min(1),
     neighborhoodDescription: z.string().optional().default(''),
     activities: z.array(z.string().min(1)).min(1),
+    activityPlaceIds: z.array(z.string()).optional(),
     transitNote: z.string().optional().default(''),
 });
 

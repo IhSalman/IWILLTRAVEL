@@ -11,6 +11,7 @@
 import { createAdminClient } from '@/utils/supabase/admin';
 import { executeItineraryPipeline, type PipelineResult } from '@/lib/agents/pipeline';
 import type { AgentInput, AgentLog } from '@/app/api/agent-itinerary/types';
+import { trackEvent } from '@/lib/analytics/track-event';
 
 export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed';
 
@@ -57,9 +58,10 @@ export async function runItineraryJob(jobId: string, opts: RunJobOptions = {}): 
         .update({ status: 'running' satisfies JobStatus, started_at: new Date().toISOString() })
         .eq('id', jobId)
         .eq('status', 'queued')
-        .select('id, input, user_id')
+        .select('id, input, user_id, source')
         .maybeSingle();
     if (!claimed) return;
+    const source = (claimed.source as string | null) ?? 'web';
 
     const logs: AgentLog[] = [];
     let lastFlush = 0;
@@ -80,7 +82,11 @@ export async function runItineraryJob(jobId: string, opts: RunJobOptions = {}): 
                 logs.push(log);
                 flush();
             },
-            { userId: (claimed.user_id as string | null) ?? null }
+            {
+                userId: (claimed.user_id as string | null) ?? null,
+                featurePrefix: source === 'seo' ? 'seo:' : '',
+                requestId: jobId,
+            }
         );
         flush(true);
         await flushing;
@@ -101,6 +107,15 @@ export async function runItineraryJob(jobId: string, opts: RunJobOptions = {}): 
                 updated_at: new Date().toISOString(),
             })
             .eq('id', jobId);
+
+        if (source !== 'seo') {
+            const jobInput = claimed.input as AgentInput;
+            await trackEvent(
+                'itinerary_generated',
+                { destination: jobInput.destination, days: jobInput.days, source },
+                { userId: (claimed.user_id as string | null) ?? null },
+            );
+        }
 
         if (opts.onSuccess) await opts.onSuccess(result, jobId).catch((e) => console.error('[Job] onSuccess failed:', e));
     } catch (err: any) {

@@ -7,6 +7,7 @@
  *   AERODATABOX_MARKET    "api.market" (default) | "rapidapi"
  */
 import type { AirportBoard, BoardFlight, FlightMovement, FlightSnapshot, FlightStatusCode, FlightStatusProvider } from './types';
+import { trackedFetch } from '@/lib/usage/api-usage';
 
 const BASES = {
     'api.market': 'https://prod.api.market/api/v1/aedbx/aerodatabox',
@@ -120,7 +121,7 @@ export class AeroDataBoxProvider implements FlightStatusProvider {
     }
 
     private async get(path: string): Promise<any | null> {
-        const res = await fetch(`${this.base}${path}`, {
+        const res = await trackedFetch(`${this.base}${path}`, {
             headers: { ...this.headers, Accept: 'application/json' },
             signal: AbortSignal.timeout(12_000),
             cache: 'no-store',

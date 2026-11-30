@@ -14,14 +14,10 @@
  */
 
 import { createAdminClient } from '@/utils/supabase/admin';
-import { generateContent, logAiUsage } from '@/utils/ai-config';
-import {
-    openWeatherForecast,
-    googleTextSearch,
-    googlePlaceDetails,
-    calculateTravelTime,
-} from '@/app/api/agent-itinerary/tools';
+import { generateContent } from '@/utils/ai-config';
+import { openWeatherForecast, calculateTravelTime } from '@/app/api/agent-itinerary/tools';
 import { getVenueHoursForWeekday, resolveTripDayDate } from '@/lib/agents/temporal-scheduler';
+import { fenceFromItinerary, findVerifiedReplacement, tripTravelMode, verifiedActivity } from '@/lib/agents/verified-swap';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -207,7 +203,10 @@ DO NOT invent prices or unverified links.
     ];
 
     try {
-        const { text, usage, model } = await generateContent(disruptionContext, { role: 'analytical' });
+        const { text } = await generateContent(disruptionContext, {
+            role: 'analytical',
+            usage: { userId: affectedItineraries[0].user_id, feature: 'disruption-sentinel' },
+        });
         const [proposal, optionsRaw] = text.split('OPTIONS:');
         if (proposal?.trim()) aiProposal = proposal.trim();
 
@@ -220,12 +219,6 @@ DO NOT invent prices or unverified links.
             if (opts.length > 0) parsedOptions = opts;
         }
 
-        logAiUsage({
-            userId: affectedItineraries[0].user_id,
-            featureType: 'disruption-sentinel',
-            ...usage,
-            model,
-        }).catch(() => {});
     } catch (aiError) {
         console.error('[DisruptionSentinel] AI error:', aiError);
     }
@@ -302,7 +295,7 @@ export async function scanItineraryLiveConditions(itineraryRow: any): Promise<{
     let alertsCreated = 0;
 
     // 1. Fetch live weather forecast for destination
-    const forecast = await openWeatherForecast(city).catch(() => null);
+    const forecast = await openWeatherForecast(city, itin.blackboardState?.destination?.center).catch(() => null);
     const forecastEntries = forecast ? Object.entries(forecast) : [];
 
     // Pool of already-used venue names
@@ -310,8 +303,6 @@ export async function scanItineraryLiveConditions(itineraryRow: any): Promise<{
         itin.days.flatMap((d: any) => (d.activities || []).map((a: any) => String(a.title || '').toLowerCase()))
     );
 
-    // Truth pool from persisted blackboardState (or fetch fresh indoor venues from Google Places)
-    const truthPool: any[] = itin.blackboardState?.truthPool || [];
 
     for (let dIdx = 0; dIdx < Math.min(itin.days.length, 5); dIdx++) {
         const day = itin.days[dIdx];
@@ -347,51 +338,33 @@ export async function scanItineraryLiveConditions(itineraryRow: any): Promise<{
                 ? 'aqi'
                 : 'weather';
 
-        // Find a verified indoor / open replacement via Google Places or Truth Pool
-        let replacementCandidate = truthPool.find((v: any) => {
-            if (!v?.name || usedNames.has(String(v.name).toLowerCase())) return false;
-            const typesStr = (v.types || []).join(' ').toLowerCase();
-            if (triggerType !== 'venue_closure' && /\b(park|nature|trail)\b/.test(typesStr)) return false;
-            return true;
+        // Verified replacement near this day's stops and inside the trip's destination.
+        // Weather/air-quality swaps never pick another outdoor place.
+        const found = await findVerifiedReplacement({
+            itin,
+            dayIdx: dIdx,
+            weekday,
+            query: triggerType === 'venue_closure' ? 'top attractions' : 'indoor museums galleries and markets',
+            usedNames,
+            accept: (c: any) =>
+                triggerType === 'venue_closure' || !/\b(park|garden|beach|trail|hiking|nature|viewpoint|scenic)/i.test([c.primaryType, ...(c.types || [])].join(' ')),
         });
-
-        if (!replacementCandidate) {
-            const freshIndoor = await googleTextSearch(`best indoor museums galleries markets in ${city}`).catch(() => null);
-            replacementCandidate = (freshIndoor || []).find(
-                (v: any) => v?.name && !usedNames.has(String(v.name).toLowerCase())
-            );
-        }
-
-        if (!replacementCandidate) continue;
-
-        const detail = await googlePlaceDetails(replacementCandidate.name, city, replacementCandidate.placeId).catch(() => null);
-        const repHours = getVenueHoursForWeekday(detail?.openingHours, weekday);
-        if (repHours?.isClosed) continue;
-
-        usedNames.add(String(replacementCandidate.name).toLowerCase());
+        if (!found) continue;
+        usedNames.add(String(found.detail.name || found.candidate.name).toLowerCase());
 
         const newActivity = {
-            ...targetAct,
-            title: detail?.name || replacementCandidate.name,
-            description:
-                detail?.summary ||
-                `Verified indoor/open alternative in ${city}, selected dynamically by DGIS Live Sentinel.`,
-            address: detail?.address || replacementCandidate.address || city,
-            rating: detail?.rating || replacementCandidate.rating || 4.4,
-            totalRatings: detail?.totalRatings || replacementCandidate.totalRatings || 150,
-            photoUrl: detail?.photoUrl || null,
-            openingHours: detail?.openingHours || [],
-            openingHoursVerified: true,
-            lat: detail?.lat ?? replacementCandidate.lat,
-            lng: detail?.lng ?? replacementCandidate.lng,
-            airQuality: detail?.airQuality || targetAct.airQuality || null,
-            source: 'Google Maps (Live Re-Planner)',
-            scheduleAdjustmentNote:
-                triggerType === 'venue_closure'
-                    ? `Swapped in because "${targetAct.title}" is closed on ${weekday}.`
-                    : triggerType === 'aqi'
-                    ? `Swapped in due to elevated AQI (${targetAct?.airQuality?.aqi}) at outdoor stop "${targetAct.title}".`
-                    : `Swapped in due to ${weatherDesc || 'rain forecast'} (${precip}% precip) on Day ${day.day}.`,
+            ...verifiedActivity(found, {
+                time: targetAct.time,
+                weekday,
+                fence: fenceFromItinerary(itin),
+                note:
+                    triggerType === 'venue_closure'
+                        ? `Swapped in because "${targetAct.title}" is closed on ${weekday}.`
+                        : triggerType === 'aqi'
+                        ? `Swapped in due to high air pollution (AQI ${targetAct?.airQuality?.aqi}) at outdoor stop "${targetAct.title}".`
+                        : `Swapped in due to ${weatherDesc || 'rain forecast'} (${precip}% chance of rain) on Day ${day.day}.`,
+            }),
+            airQuality: found.detail.airQuality || targetAct.airQuality || null,
         };
 
         const afterActivities = [...day.activities];
@@ -406,7 +379,7 @@ export async function scanItineraryLiveConditions(itineraryRow: any): Promise<{
                     originLng: prev.lng,
                     destinationLat: newActivity.lat,
                     destinationLng: newActivity.lng,
-                    travelMode: 'WALK',
+                    travelMode: tripTravelMode(itin),
                 }).catch(() => null);
                 if (route) {
                     afterActivities[targetIdx - 1] = {

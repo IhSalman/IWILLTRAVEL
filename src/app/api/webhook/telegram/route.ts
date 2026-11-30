@@ -182,7 +182,14 @@ export async function POST(req: Request) {
                             interests: agentInput.interests,
                             status: 'active',
                         });
-                        await sendTelegramMessage(chatId, formatItineraryForTelegram(result.itinerary));
+                        // Say which place was planned: a bare name like "Valencia" resolves to the most prominent match.
+                        const where = result.itinerary.blackboardState?.destination?.label;
+                        await sendTelegramMessage(
+                            chatId,
+                            (where ? `📍 Planned for *${where}*
+
+` : '') + formatItineraryForTelegram(result.itinerary)
+                        );
                         if (quota.creditsAvailable) await deductCredits(userId, 1);
                         else await deductUsage(userId, 'itinerary', 1);
                     },

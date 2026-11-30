@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { getCache, setCache } from '@/utils/cache';
 import { requirePlan } from '@/utils/require-plan';
 import { deductUsage, deductCredits } from '@/utils/usage';
-import { generateContent, logAiUsage } from '@/utils/ai-config';
+import { generateContent } from '@/utils/ai-config';
 import crypto from 'node:crypto';
 
 const MAX_TEXT_LENGTH = 5_000;
@@ -48,19 +48,13 @@ Return a JSON object with:
 - translatedText: the full translation strictly in ${safeTargetLang}
 - detectedLanguage: what language you detected in the image`;
 
-            const { text: aiResponse, usage, model } = await generateContent(prompt, {
+            const { text: aiResponse, usage } = await generateContent(prompt, {
                 role: 'analytical',
                 json: true,
                 image: { mimeType, data: imageBase64 },
-                systemInstruction: "You are a strict and expert visual translator. Return ONLY valid JSON."
+                systemInstruction: "You are a strict and expert visual translator. Return ONLY valid JSON.",
+                usage: { userId: user?.id, feature: 'translate-image' },
             });
-
-            logAiUsage({
-                userId: user?.id || 'guest',
-                featureType: 'translate-image',
-                ...usage,
-                model,
-            }).catch(() => {});
 
             if (user) {
                 if (useCredits) deductCredits(user.id, 1).catch(() => {});
@@ -114,18 +108,12 @@ Do not output in English unless ${safeTargetLang} is English.
 Text: "${safeText}"`;
         }
 
-        const { text: aiResponse, usage, model } = await generateContent(prompt, {
+        const { text: aiResponse, usage } = await generateContent(prompt, {
             role: 'analytical',
             json: type === 'grammar',
-            systemInstruction
+            systemInstruction,
+            usage: { userId: user?.id, feature: type === 'grammar' ? 'grammar-check' : 'translate' },
         });
-
-        logAiUsage({
-            userId: user?.id || 'guest',
-            featureType: type === 'grammar' ? 'grammar-check' : 'translate',
-            ...usage,
-            model,
-        }).catch(() => {});
 
         if (user) {
             if (useCredits) deductCredits(user.id, 1).catch(() => {});

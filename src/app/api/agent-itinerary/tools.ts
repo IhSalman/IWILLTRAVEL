@@ -47,15 +47,16 @@ export function amadeusErrorHandler(err: any): string {
 }
 
 import { cached, DAY_MS } from '@/utils/cache';
+import { trackedFetch, trackCall, logApiCall } from '@/lib/usage/api-usage';
+import { areaNameOf, countryCodeOf, localityOf } from '@/lib/geo/destination';
+import type { Viewport } from '@/lib/geo/geo-gate';
+import { searchFlights } from '@/lib/travel-search/flights';
+import { searchHotels } from '@/lib/travel-search/hotels';
 const GOOGLE_PLACES_KEY = process.env.GOOGLE_PLACES_API_KEY || '';
 const OPENWEATHER_KEY = process.env.OPENWEATHER_API_KEY || '';
 const FOURSQUARE_KEY = process.env.FOURSQUARE_API_KEY || '';
 const KIWI_API_KEY = process.env.KIWI_API_KEY || '';
-const DUFFEL_TOKEN = process.env.DUFFEL_TOKEN || '';
 const RAPIDAPI_KEY = process.env.RAPIDAPI_KEY || '';
-const TRAVELPAYOUTS_TOKEN = process.env.TRAVELPAYOUTS_TOKEN || '';
-const TRAVELPAYOUTS_MARKER = process.env.TRAVELPAYOUTS_MARKER || '515463';
-const APIFY_API_KEY = process.env.APIFY_API_KEY || '';
 
 /**
  * Exponential backoff utility for robust API calls (as specified in thesis section 4.9)
@@ -81,7 +82,7 @@ async function withRetry<T>(
  */
 async function fetchWithRetry(url: string, options?: RequestInit, retries: number = 2): Promise<Response> {
     return withRetry(async () => {
-        const res = await fetch(url, options);
+        const res = await trackedFetch(url, options);
         if (!res.ok) {
             // Retry on server errors (5xx) or rate limits (429)
             if (res.status >= 500 || res.status === 429) {
@@ -145,19 +146,21 @@ async function googleReverseGeocode(lat: number, lon: number) {
 // ─── Google Weather API Helper ────────────────────────────────────────────────
 // Uses GOOGLE_PLACES_API_KEY — no separate key needed.
 // Returns a clean daily forecast summary for the AI composer agent.
-export async function openWeatherForecast(city: string) {
+export async function openWeatherForecast(city: string, coords?: { lat: number; lng: number }) {
     if (!GOOGLE_PLACES_KEY) return null;
 
     try {
-        // Step 1: Geocode city
-        const geoUrl = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(city)}&key=${GOOGLE_PLACES_KEY}`;
-        const geoRes = await fetchWithRetry(geoUrl);
-        const geoData = await geoRes.json();
-        const loc = geoData.results?.[0]?.geometry?.location;
-        
+        // Step 1: use the resolved destination's coordinates; geocode only as a fallback.
+        let loc = coords ?? null;
         if (!loc) {
-            console.warn('[Google Weather API] Geocoding failed for city:', city, 'Status:', geoData.status);
-            return null;
+            const geoUrl = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(city)}&key=${GOOGLE_PLACES_KEY}`;
+            const geoRes = await fetchWithRetry(geoUrl);
+            const geoData = await geoRes.json();
+            loc = geoData.results?.[0]?.geometry?.location ?? null;
+            if (!loc) {
+                console.warn('[Google Weather API] Geocoding failed for city:', city, 'Status:', geoData.status);
+                return null;
+            }
         }
 
         // Step 2: Call Google Weather API
@@ -399,134 +402,6 @@ export async function kiwiSearchHotels(params: {
     }
 }
 
-// ─── Comparison Deep-Link Generators ───
-export function generateComparisonLinks(params: {
-    origin: string;
-    destination: string;
-    departureDate: string; // YYYY-MM-DD
-    returnDate?: string;
-}) {
-    const { origin, destination, departureDate, returnDate } = params;
-    const depParts = departureDate.split('-');
-    const depYMD = depParts.join('');
-    const retYMD = returnDate ? returnDate.split('-').join('') : '';
-
-    return {
-        skyscanner: `https://www.skyscanner.com/transport/flights/${encodeURIComponent(origin)}/${encodeURIComponent(destination)}/${depParts[0].slice(2)}${depParts[1]}${depParts[2]}/${retYMD ? `${returnDate!.slice(2, 4)}${returnDate!.slice(5, 7)}${returnDate!.slice(8, 10)}` : ''}?adults=1`,
-        googleFlights: `https://www.google.com/travel/flights?q=flights+from+${encodeURIComponent(origin)}+to+${encodeURIComponent(destination)}+on+${departureDate}${returnDate ? `+returning+${returnDate}` : ''}`,
-        kayak: `https://www.kayak.com/flights/${encodeURIComponent(origin)}-${encodeURIComponent(destination)}/${departureDate}${returnDate ? `/${returnDate}` : ''}?sort=bestflight_a`,
-    };
-}
-
-export function generateHotelComparisonLinks(params: {
-    city: string;
-    checkIn: string;
-    checkOut: string;
-}) {
-    const { city, checkIn, checkOut } = params;
-    return {
-        bookingCom: `https://www.booking.com/searchresults.html?ss=${encodeURIComponent(city)}&checkin=${checkIn}&checkout=${checkOut}`,
-        hotelscom: `https://www.hotels.com/search.do?q-destination=${encodeURIComponent(city)}&q-check-in=${checkIn}&q-check-out=${checkOut}`,
-        tripadvisor: `https://www.tripadvisor.com/Hotels-g-${encodeURIComponent(city)}-Hotels.html`,
-        agoda: `https://www.agoda.com/search?city=${encodeURIComponent(city)}&checkIn=${checkIn}&checkOut=${checkOut}`,
-    };
-}
-
-// ─── Travelpayouts Tool Helpers ───
-
-/**
- * Travelpayouts v3 Flight Data API (Cached Prices)
- */
-export async function travelpayoutsSearchFlights(params: {
-    origin: string;
-    destination: string;
-    departureDate: string; // YYYY-MM
-    returnDate?: string;
-    currency?: string;
-}) {
-    if (!TRAVELPAYOUTS_TOKEN) return null;
-
-    const url = new URL('https://api.travelpayouts.com/v3/prices_for_dates');
-    url.searchParams.set('origin', params.origin);
-    url.searchParams.set('destination', params.destination);
-    url.searchParams.set('departure_at', params.departureDate.substring(0, 7)); // API expects YYYY-MM
-    if (params.returnDate) url.searchParams.set('return_at', params.returnDate.substring(0, 7));
-    url.searchParams.set('currency', params.currency || 'USD');
-    url.searchParams.set('token', TRAVELPAYOUTS_TOKEN);
-    url.searchParams.set('sorting', 'price');
-    url.searchParams.set('limit', '10');
-
-    try {
-        const res = await fetchWithRetry(url.toString());
-        const data = await res.json();
-        if (!data.success || !data.data?.length) return null;
-
-        return data.data.map((f: any) => ({
-            from: f.origin || params.origin,
-            to: f.destination || params.destination,
-            price: f.price,
-            date: f.departure_at,
-            airline: f.airline,
-            duration: `${f.duration}m`,
-            stops: f.transfers,
-            source: 'Travelpayouts',
-            bookingUrl: `https://tp.media/r?marker=${TRAVELPAYOUTS_MARKER}&trs=1&p=1&u=https%3A%2F%2Fwww.aviasales.com%2Fsearch%2F${f.origin}${f.departure_at.replace(/-/g, '')}${f.destination}${f.transfers > 0 ? '1' : '0'}`
-        }));
-    } catch (err: any) {
-        console.warn('[Travelpayouts Flights] Error:', err.message);
-        return null;
-    }
-}
-
-/**
- * Travelpayouts Hotellook Cache API
- */
-export async function travelpayoutsSearchHotels(params: {
-    cityName: string;
-    checkIn: string;
-    checkOut: string;
-    currency?: string;
-}) {
-    if (!TRAVELPAYOUTS_TOKEN) return null;
-
-    // Use Hotellook lookup to find locationId first
-    const lookupUrl = `https://engine.hotellook.com/api/v2/lookup.json?query=${encodeURIComponent(params.cityName)}&lang=en&lookFor=city&limit=1`;
-    try {
-        const lookupRes = await fetchWithRetry(lookupUrl);
-        const lookupData = await lookupRes.json();
-        const locationId = lookupData.results?.locations?.[0]?.id;
-        if (!locationId) return null;
-
-        // Fetch cached offers for this location
-        const searchUrl = `https://engine.hotellook.com/api/v2/cache.json?location=${locationId}&checkIn=${params.checkIn}&checkOut=${params.checkOut}&currency=${params.currency || 'USD'}&limit=10&token=${TRAVELPAYOUTS_TOKEN}`;
-        const res = await fetchWithRetry(searchUrl);
-        const data = await res.json();
-        
-        return (data || []).map((h: any) => ({
-            city: params.cityName,
-            name: h.hotelName || 'Hotel',
-            price: h.price || 0,
-            rating: h.stars || 3,
-            roomType: 'Standard',
-            source: 'Travelpayouts',
-            bookingUrl: `https://tp.media/r?marker=${TRAVELPAYOUTS_MARKER}&trs=1&p=1&u=https%3A%2F%2Fsearch.hotellook.com%2Fhotels%3FlocationId%3D${locationId}%26checkIn%3D${params.checkIn}%26checkOut%3D${params.checkOut}%26adults%3D1`,
-            stars: h.stars || 0,
-            location: params.cityName,
-            amenities: [],
-        }));
-    } catch (err: any) {
-        console.warn('[Travelpayouts Hotels] Error:', err.message);
-        return null;
-    }
-}
-
-/**
- * Generates an affiliate link for any travel URL
- */
-export function generateTravelpayoutsAffiliateLink(targetUrl: string): string {
-    return `https://tp.media/r?marker=${TRAVELPAYOUTS_MARKER}&trs=1&p=1&u=${encodeURIComponent(targetUrl)}`;
-}
-
 // ─── IATA Code Resolution ───
 // Converts a city name like "Paris" or "Kuopio" into the correct IATA code
 const iataCache = new Map<string, string>();
@@ -541,11 +416,11 @@ export async function resolveIATACode(cityName: string): Promise<string> {
 
     if (amadeus && !local) {
         try {
-            const response = await amadeus.referenceData.locations.get({
+            const response = await trackCall<any>('amadeus', 'locations', () => amadeus.referenceData.locations.get({
                 keyword: cityName.trim(),
                 subType: 'CITY,AIRPORT',
                 'page[limit]': 1,
-            });
+            }));
             const topResult = response?.data?.[0];
             if (topResult) {
                 const code = topResult.iataCode?.toUpperCase();
@@ -598,7 +473,7 @@ export async function resolveIATACode(cityName: string): Promise<string> {
 export async function googleTextSearch(query: string) {
     if (!GOOGLE_PLACES_KEY) return null;
     const key = `gts:v1:${query.trim().toLowerCase()}`;
-    return cached(key, 14 * DAY_MS, () => googleTextSearchUncached(query));
+    return cached(key, 14 * DAY_MS, () => googleTextSearchUncached(query), { provider: 'google', endpoint: 'places.searchText' });
 }
 
 async function googleTextSearchUncached(query: string) {
@@ -647,6 +522,273 @@ async function googleTextSearchUncached(query: string) {
     }
 }
 
+// ─── Geofenced Text Search (verified itinerary pipeline) ─────────────────────
+
+export interface AreaSearchParams {
+    textQuery: string;
+    /** Results must fall inside this rectangle (Places `locationRestriction`). */
+    rect: Viewport;
+    /** ISO country code, used for address formatting and ranking. */
+    regionCode?: string;
+    /** A Places "Table A" type; dropped automatically if Google rejects it. */
+    includedType?: string;
+    /** 0–5 in 0.5 steps; finer floors are applied by the caller. */
+    minRating?: number;
+    /** e.g. ['PRICE_LEVEL_INEXPENSIVE', 'PRICE_LEVEL_MODERATE']. */
+    priceLevels?: string[];
+    /** Results per page, max 20. */
+    pageSize?: number;
+    /** Pages to fetch (each one is billed), 1–3. */
+    pages?: number;
+}
+
+export interface AreaPlace {
+    placeId: string;
+    name: string;
+    address: string;
+    lat: number;
+    lng: number;
+    rating: number;
+    totalRatings: number;
+    priceLevel: string | null;
+    primaryType: string | null;
+    types: string[];
+    countryCode: string;
+    locality: string;
+    area: string;
+    businessStatus: string | null;
+    googleMapsUri: string | null;
+    source: 'google_places' | 'osm';
+}
+
+const AREA_FIELD_MASK = [
+    'places.id',
+    'places.displayName',
+    'places.formattedAddress',
+    'places.location',
+    'places.rating',
+    'places.userRatingCount',
+    'places.priceLevel',
+    'places.primaryType',
+    'places.types',
+    'places.addressComponents',
+    'places.businessStatus',
+    'places.googleMapsUri',
+    'nextPageToken',
+].join(',');
+
+export function toAreaPlace(p: any): AreaPlace | null {
+    const lat = p?.location?.latitude;
+    const lng = p?.location?.longitude;
+    if (!p?.id || typeof lat !== 'number' || typeof lng !== 'number') return null;
+    return {
+        placeId: p.id,
+        name: p.displayName?.text || '',
+        address: p.formattedAddress || '',
+        lat,
+        lng,
+        rating: p.rating || 0,
+        totalRatings: p.userRatingCount || 0,
+        priceLevel: p.priceLevel ? String(p.priceLevel).replace('PRICE_LEVEL_', '').toLowerCase() : null,
+        primaryType: p.primaryType || null,
+        types: Array.isArray(p.types) ? p.types : [],
+        countryCode: countryCodeOf(p.addressComponents),
+        locality: localityOf(p.addressComponents),
+        area: areaNameOf(p.addressComponents),
+        businessStatus: p.businessStatus || null,
+        googleMapsUri: p.googleMapsUri || null,
+        source: 'google_places',
+    };
+}
+
+async function areaSearchPage(params: AreaSearchParams, pageToken?: string, withType = true): Promise<{ places: AreaPlace[]; next?: string; typeRejected?: boolean } | null> {
+    const body: Record<string, unknown> = {
+        textQuery: params.textQuery,
+        languageCode: 'en',
+        pageSize: Math.min(20, Math.max(1, params.pageSize ?? 20)),
+        locationRestriction: {
+            rectangle: {
+                low: { latitude: params.rect.low.lat, longitude: params.rect.low.lng },
+                high: { latitude: params.rect.high.lat, longitude: params.rect.high.lng },
+            },
+        },
+    };
+    if (params.regionCode) body.regionCode = params.regionCode.toLowerCase();
+    if (withType && params.includedType) body.includedType = params.includedType;
+    if (params.minRating) body.minRating = Math.floor(params.minRating * 2) / 2;
+    if (params.priceLevels?.length) body.priceLevels = params.priceLevels;
+    if (pageToken) body.pageToken = pageToken;
+
+    const res = await fetchWithRetry('https://places.googleapis.com/v1/places:searchText', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': GOOGLE_PLACES_KEY, 'X-Goog-FieldMask': AREA_FIELD_MASK },
+        body: JSON.stringify(body),
+    });
+    if (res.status === 400 && withType && params.includedType) return { places: [], typeRejected: true };
+    if (!res.ok) {
+        console.warn('[Places API New] Area search failed:', res.status, params.textQuery);
+        return null;
+    }
+    const data = await res.json();
+    return {
+        places: (data.places || []).map(toAreaPlace).filter((p: AreaPlace | null): p is AreaPlace => !!p && !!p.name),
+        next: data.nextPageToken || undefined,
+    };
+}
+
+async function searchPlacesInAreaUncached(params: AreaSearchParams): Promise<AreaPlace[] | null> {
+    try {
+        let withType = true;
+        let page = await areaSearchPage(params, undefined, withType);
+        if (page?.typeRejected) {
+            console.warn(`[Places API New] includedType "${params.includedType}" rejected; retrying without it.`);
+            withType = false;
+            page = await areaSearchPage(params, undefined, withType);
+        }
+        if (!page) return null;
+        const out = [...page.places];
+        let next = page.next;
+        for (let i = 1; i < Math.min(3, params.pages ?? 1) && next; i++) {
+            const more = await areaSearchPage(params, next, withType);
+            if (!more) break;
+            out.push(...more.places);
+            next = more.next;
+        }
+        return out;
+    } catch (err: any) {
+        console.warn('[Places API New] Area search error:', err.message);
+        return null;
+    }
+}
+
+/**
+ * Text search that can only return places inside `rect`. Cached 14 days.
+ * Results still go through the Geo-Gate: the rectangle is coarse and does not
+ * check the country, opening status or place type.
+ */
+export async function searchPlacesInArea(params: AreaSearchParams): Promise<AreaPlace[]> {
+    if (!GOOGLE_PLACES_KEY) return [];
+    const r = (n: number) => n.toFixed(3);
+    const key = [
+        'gts:v2',
+        params.textQuery.trim().toLowerCase(),
+        `${r(params.rect.low.lat)},${r(params.rect.low.lng)},${r(params.rect.high.lat)},${r(params.rect.high.lng)}`,
+        params.regionCode || '',
+        params.includedType || '',
+        params.minRating || '',
+        (params.priceLevels || []).join('|'),
+        params.pageSize || 20,
+        params.pages || 1,
+    ].join(':');
+    return (await cached(key, 14 * DAY_MS, () => searchPlacesInAreaUncached(params), { provider: 'google', endpoint: 'places.searchText' })) || [];
+}
+
+// ─── Restaurants near a stop (meal planning) ────────────────────────────────
+
+export interface RestaurantPlace extends AreaPlace {
+    /** Regular weekly hours ("Monday: 12:00 – 4:00 PM"). */
+    openingHours: string[];
+    servesLunch: boolean | null;
+    servesDinner: boolean | null;
+    servesVegetarianFood: boolean | null;
+}
+
+const RESTAURANT_FIELDS = [
+    'id', 'displayName', 'formattedAddress', 'location', 'rating', 'userRatingCount', 'priceLevel',
+    'primaryType', 'types', 'addressComponents', 'businessStatus', 'googleMapsUri',
+    'regularOpeningHours', 'servesLunch', 'servesDinner', 'servesVegetarianFood',
+];
+
+function toRestaurant(p: any): RestaurantPlace | null {
+    const base = toAreaPlace(p);
+    if (!base || !base.name) return null;
+    const bool = (x: unknown) => (typeof x === 'boolean' ? x : null);
+    return {
+        ...base,
+        openingHours: p.regularOpeningHours?.weekdayDescriptions || [],
+        servesLunch: bool(p.servesLunch),
+        servesDinner: bool(p.servesDinner),
+        servesVegetarianFood: bool(p.servesVegetarianFood),
+    };
+}
+
+async function restaurantsNearbyUncached(lat: number, lng: number, radiusM: number): Promise<RestaurantPlace[] | null> {
+    try {
+        const res = await fetchWithRetry('https://places.googleapis.com/v1/places:searchNearby', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Goog-Api-Key': GOOGLE_PLACES_KEY,
+                'X-Goog-FieldMask': RESTAURANT_FIELDS.map((f) => `places.${f}`).join(','),
+            },
+            body: JSON.stringify({
+                includedTypes: ['restaurant'],
+                maxResultCount: 20,
+                rankPreference: 'POPULARITY',
+                languageCode: 'en',
+                locationRestriction: { circle: { center: { latitude: lat, longitude: lng }, radius: radiusM } },
+            }),
+        });
+        if (!res.ok) {
+            console.warn('[Places API New] Restaurant nearby search failed:', res.status);
+            return null;
+        }
+        const data = await res.json();
+        return (data.places || []).map(toRestaurant).filter((p: RestaurantPlace | null): p is RestaurantPlace => !!p);
+    } catch (err: any) {
+        console.warn('[Places API New] Restaurant nearby search error:', err.message);
+        return null;
+    }
+}
+
+/** Popular restaurants within `radiusM` of a point. Cached 14 days per ~100 m cell. */
+export async function restaurantsNearby(lat: number, lng: number, radiusM: number): Promise<RestaurantPlace[]> {
+    if (!GOOGLE_PLACES_KEY) return [];
+    const key = `rnb:v1:${lat.toFixed(3)},${lng.toFixed(3)}:${Math.round(radiusM)}`;
+    return (await cached(key, 14 * DAY_MS, () => restaurantsNearbyUncached(lat, lng, radiusM), { provider: 'google', endpoint: 'places.searchNearby.atmosphere' })) || [];
+}
+
+async function restaurantsByTextUncached(query: string, rect: Viewport): Promise<RestaurantPlace[] | null> {
+    try {
+        const res = await fetchWithRetry('https://places.googleapis.com/v1/places:searchText', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Goog-Api-Key': GOOGLE_PLACES_KEY,
+                'X-Goog-FieldMask': RESTAURANT_FIELDS.map((f) => `places.${f}`).join(','),
+            },
+            body: JSON.stringify({
+                textQuery: query,
+                languageCode: 'en',
+                pageSize: 20,
+                locationRestriction: {
+                    rectangle: {
+                        low: { latitude: rect.low.lat, longitude: rect.low.lng },
+                        high: { latitude: rect.high.lat, longitude: rect.high.lng },
+                    },
+                },
+            }),
+        });
+        if (!res.ok) {
+            console.warn('[Places API New] Restaurant text search failed:', res.status, query);
+            return null;
+        }
+        const data = await res.json();
+        return (data.places || []).map(toRestaurant).filter((p: RestaurantPlace | null): p is RestaurantPlace => !!p);
+    } catch (err: any) {
+        console.warn('[Places API New] Restaurant text search error:', err.message);
+        return null;
+    }
+}
+
+/** Restaurants matching a query (e.g. "halal restaurant") inside a box. Cached 14 days. */
+export async function restaurantsByText(query: string, rect: Viewport): Promise<RestaurantPlace[]> {
+    if (!GOOGLE_PLACES_KEY) return [];
+    const r = (n: number) => n.toFixed(3);
+    const key = `rts:v1:${query.toLowerCase()}:${r(rect.low.lat)},${r(rect.low.lng)},${r(rect.high.lat)},${r(rect.high.lng)}`;
+    return (await cached(key, 14 * DAY_MS, () => restaurantsByTextUncached(query, rect), { provider: 'google', endpoint: 'places.searchText.atmosphere' })) || [];
+}
+
 /**
  * Nearby Search using Places API (New)
  * POST https://places.googleapis.com/v1/places:searchNearby
@@ -655,7 +797,7 @@ async function googleTextSearchUncached(query: string) {
 export async function googleNearbySearch(lat: number, lng: number, type: string, keyword?: string) {
     if (!GOOGLE_PLACES_KEY) return [];
     const key = `gns:v1:${lat.toFixed(3)},${lng.toFixed(3)}:${type}:${(keyword || '').toLowerCase()}`;
-    return cached(key, 14 * DAY_MS, () => googleNearbySearchUncached(lat, lng, type, keyword));
+    return cached(key, 14 * DAY_MS, () => googleNearbySearchUncached(lat, lng, type, keyword), { provider: 'google', endpoint: 'places.searchNearby' });
 }
 
 async function googleNearbySearchUncached(lat: number, lng: number, type: string, keyword?: string) {
@@ -717,24 +859,25 @@ async function googleNearbySearchUncached(lat: number, lng: number, type: string
  * (memoised per ~11 km cell) and "open now" is dropped, since it is meaningless
  * for a future trip day.
  */
-export async function googlePlaceDetails(placeName: string, city: string, knownPlaceId?: string) {
+export async function googlePlaceDetails(placeName: string, city: string, knownPlaceId?: string, area?: Viewport) {
     if (!GOOGLE_PLACES_KEY) {
         console.error('[Places] GOOGLE_PLACES_API_KEY is missing — place details unavailable');
         return null;
     }
     const validId = knownPlaceId && !knownPlaceId.startsWith('osm_') ? knownPlaceId : null;
+    const areaKey = area ? `${area.low.lat.toFixed(2)},${area.low.lng.toFixed(2)},${area.high.lat.toFixed(2)},${area.high.lng.toFixed(2)}` : '';
     const key = validId
-        ? `gpd:v1:id:${validId}`
-        : `gpd:v1:q:${placeName.trim().toLowerCase()}|${city.trim().toLowerCase()}`;
+        ? `gpd:v2:id:${validId}`
+        : `gpd:v2:q:${placeName.trim().toLowerCase()}|${city.trim().toLowerCase()}|${areaKey}`;
 
-    const detail = await cached(key, 3 * DAY_MS, () => googlePlaceDetailsUncached(placeName, city, knownPlaceId));
+    const detail = await cached(key, 3 * DAY_MS, () => googlePlaceDetailsUncached(placeName, city, knownPlaceId, area), { provider: 'google', endpoint: 'places.details.atmosphere' });
     if (!detail) return null;
 
     const airQuality = detail.lat && detail.lng ? await getAirQuality(detail.lat, detail.lng) : null;
     return { ...detail, isOpenNow: null, ...(airQuality ? { airQuality } : {}) };
 }
 
-async function googlePlaceDetailsUncached(placeName: string, city: string, knownPlaceId?: string) {
+async function googlePlaceDetailsUncached(placeName: string, city: string, knownPlaceId?: string, area?: Viewport) {
     if (!GOOGLE_PLACES_KEY) {
         // No key → no verified data. Never fabricate ratings, hours or air quality.
         console.error('[Places] GOOGLE_PLACES_API_KEY is missing — place details unavailable');
@@ -756,9 +899,20 @@ async function googlePlaceDetailsUncached(placeName: string, city: string, known
                     'X-Goog-Api-Key': GOOGLE_PLACES_KEY,
                     'X-Goog-FieldMask': searchFieldMask,
                 },
+                // Name lookups stay inside the trip's area when one is known.
                 body: JSON.stringify({
                     textQuery: `${placeName} in ${city}`,
-                    maxResultCount: 1,
+                    pageSize: 1,
+                    ...(area
+                        ? {
+                              locationRestriction: {
+                                  rectangle: {
+                                      low: { latitude: area.low.lat, longitude: area.low.lng },
+                                      high: { latitude: area.high.lat, longitude: area.high.lng },
+                                  },
+                              },
+                          }
+                        : {}),
                 }),
             });
             if (!searchRes.ok) return null;
@@ -788,12 +942,16 @@ async function googlePlaceDetailsUncached(placeName: string, city: string, known
         'photos',
         'reviews',
         'currentOpeningHours',
+        'regularOpeningHours',
         'priceLevel',
         'primaryType',
         'types',
         'nationalPhoneNumber',
         'websiteUri',
         'accessibilityOptions',
+        'businessStatus',
+        'googleMapsUri',
+        'addressComponents',
     ].join(',');
 
     try {
@@ -826,7 +984,9 @@ async function googlePlaceDetailsUncached(placeName: string, city: string, known
         const lng = place.location?.longitude ?? location?.longitude;
         const formattedAddress = place.formattedAddress || `${placeName}, ${city}`;
 
+        const access = place.accessibilityOptions || {};
         return {
+            placeId: place.id || placeId,
             name: place.displayName?.text || displayName,
             address: formattedAddress,
             rating: place.rating || 0,
@@ -834,13 +994,23 @@ async function googlePlaceDetailsUncached(placeName: string, city: string, known
             summary: place.editorialSummary?.text || '',
             photoUrl,
             photoCount: place.photos?.length || 0,
-            openingHours: place.currentOpeningHours?.weekdayDescriptions || [],
+            // Regular weekly hours suit future trip dates; the next-7-days version
+            // (with holiday exceptions) is kept separately for trips starting soon.
+            openingHours: place.regularOpeningHours?.weekdayDescriptions || place.currentOpeningHours?.weekdayDescriptions || [],
+            openingHoursNext7Days: place.currentOpeningHours?.weekdayDescriptions || [],
             isOpenNow: place.currentOpeningHours?.openNow ?? null,
             priceLevel: place.priceLevel?.replace('PRICE_LEVEL_', '') || null,
+            primaryType: place.primaryType || null,
             types: (place.types || []).slice(0, 4).map((t: string) => t.replace(/_/g, ' ')),
             topReviews,
             lat,
             lng,
+            businessStatus: place.businessStatus || null,
+            googleMapsUri: place.googleMapsUri || null,
+            countryCode: countryCodeOf(place.addressComponents),
+            locality: localityOf(place.addressComponents),
+            wheelchairAccessibleEntrance: typeof access.wheelchairAccessibleEntrance === 'boolean' ? access.wheelchairAccessibleEntrance : null,
+            websiteUri: place.websiteUri || null,
         };
     } catch (err: any) {
         console.warn('[Places API New] Details fetch failed:', err.message);
@@ -866,7 +1036,7 @@ export async function calculateTravelTime(params: {
     const key = `route:v1:${mode}:${r(params.originLat)},${r(params.originLng)}>${r(params.destinationLat)},${r(params.destinationLng)}`;
     // Walking/cycling/transit times are stable; driving depends on traffic.
     const ttl = mode === 'DRIVE' ? 7 * DAY_MS : 30 * DAY_MS;
-    return cached(key, ttl, () => calculateTravelTimeUncached(params, mode));
+    return cached(key, ttl, () => calculateTravelTimeUncached(params, mode), { provider: 'google', endpoint: 'routes.computeRoutes' });
 }
 
 async function calculateTravelTimeUncached(
@@ -874,7 +1044,7 @@ async function calculateTravelTimeUncached(
     mode: string
 ): Promise<{ minutes: number; distanceKm: number; mode: string } | null> {
     try {
-        const res = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+        const res = await trackedFetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -902,6 +1072,144 @@ async function calculateTravelTimeUncached(
         console.warn('[Routes API] Travel time error:', err.message);
         return null;
     }
+}
+
+// ─── Day routes with drawable lines (verified itinerary map) ─────────────────
+
+export type RouteMode = 'WALK' | 'DRIVE' | 'TRANSIT';
+
+export interface RouteStop {
+    placeId: string;
+    lat: number;
+    lng: number;
+}
+
+export interface ComputedLeg {
+    fromPlaceId: string;
+    toPlaceId: string;
+    mode: RouteMode;
+    minutes: number;
+    distanceKm: number;
+    polyline?: string;
+    transitLines?: string[];
+}
+
+const ROUTE_LEG_FIELDS = 'routes.legs.duration,routes.legs.distanceMeters,routes.legs.polyline.encodedPolyline';
+const TRANSIT_LEG_FIELDS = `${ROUTE_LEG_FIELDS},routes.legs.steps.travelMode,routes.legs.steps.transitDetails.transitLine.nameShort,routes.legs.steps.transitDetails.transitLine.name,routes.legs.steps.transitDetails.transitLine.vehicle.type`;
+const wp = (s: RouteStop) => ({ location: { latLng: { latitude: s.lat, longitude: s.lng } } });
+const secs = (d?: string) => parseInt(String(d || '0').replace('s', ''), 10) || 0;
+
+async function routeLegsUncached(stops: RouteStop[], mode: RouteMode): Promise<Omit<ComputedLeg, 'fromPlaceId' | 'toPlaceId'>[] | null> {
+    try {
+        const res = await trackedFetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Goog-Api-Key': GOOGLE_PLACES_KEY,
+                'X-Goog-FieldMask': mode === 'TRANSIT' ? TRANSIT_LEG_FIELDS : ROUTE_LEG_FIELDS,
+            },
+            body: JSON.stringify({
+                origin: wp(stops[0]),
+                destination: wp(stops[stops.length - 1]),
+                ...(stops.length > 2 ? { intermediates: stops.slice(1, -1).map(wp) } : {}),
+                travelMode: mode,
+                // Trips are in the future: today's traffic is irrelevant (and costs more).
+                ...(mode === 'DRIVE' ? { routingPreference: 'TRAFFIC_UNAWARE' } : {}),
+                polylineQuality: 'HIGH_QUALITY',
+                computeAlternativeRoutes: false,
+                languageCode: 'en-US',
+            }),
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        const legs = data.routes?.[0]?.legs;
+        if (!Array.isArray(legs) || legs.length !== stops.length - 1) return null;
+        return legs.map((leg: any) => {
+            const lines: string[] = Array.from(
+                new Set(
+                    (leg.steps || [])
+                        .map((st: any) => st.transitDetails?.transitLine)
+                        .filter(Boolean)
+                        .map((l: any) => [l.vehicle?.type ? String(l.vehicle.type).replace(/_/g, ' ').toLowerCase() : '', l.nameShort || l.name].filter(Boolean).join(' ')),
+                ),
+            );
+            return {
+                mode,
+                minutes: Math.max(1, Math.round(secs(leg.duration) / 60)),
+                distanceKm: Math.round(((leg.distanceMeters || 0) / 1000) * 10) / 10,
+                polyline: leg.polyline?.encodedPolyline || undefined,
+                ...(lines.length ? { transitLines: lines } : {}),
+            };
+        });
+    } catch (err: any) {
+        console.warn('[Routes API] Day route error:', err.message);
+        return null;
+    }
+}
+
+/** Legs between consecutive stops for one call (walk/drive with waypoints, or a single transit leg). Cached 30 days. */
+async function routeLegs(stops: RouteStop[], mode: RouteMode) {
+    const r = (n: number) => n.toFixed(4);
+    const key = `route:v2:${mode}:${stops.map((s) => `${r(s.lat)},${r(s.lng)}`).join('>')}`;
+    return cached(key, 30 * DAY_MS, () => routeLegsUncached(stops, mode), { provider: 'google', endpoint: 'routes.computeRoutes' });
+}
+
+/**
+ * Real routes for a day's stops in the trip's travel mode, with an encoded
+ * polyline per leg so the map draws exactly the route the times came from.
+ * - WALK / DRIVE: one request per day (up to 10 waypoints per request).
+ * - TRANSIT: one request per leg (transit does not support waypoints); legs
+ *   under 1 km are walked instead.
+ * Returns one entry per leg; null where Google had no route.
+ */
+export async function computeDayRoute(stops: RouteStop[], mode: RouteMode): Promise<(ComputedLeg | null)[]> {
+    if (!GOOGLE_PLACES_KEY || stops.length < 2) return [];
+    const out: (ComputedLeg | null)[] = new Array(stops.length - 1).fill(null);
+    const tag = (i: number, leg: Omit<ComputedLeg, 'fromPlaceId' | 'toPlaceId'>): ComputedLeg => ({
+        fromPlaceId: stops[i].placeId,
+        toPlaceId: stops[i + 1].placeId,
+        ...leg,
+    });
+
+    if (mode === 'TRANSIT') {
+        await Promise.all(
+            out.map(async (_, i) => {
+                const a = stops[i];
+                const b = stops[i + 1];
+                const crowKm = haversineKmPlain(a, b);
+                const legMode: RouteMode = crowKm < 1 ? 'WALK' : 'TRANSIT';
+                let legs = await routeLegs([a, b], legMode);
+                if (!legs && legMode === 'TRANSIT') legs = await routeLegs([a, b], 'WALK'); // no transit option: walk it
+                if (legs?.[0]) out[i] = tag(i, legs[0]);
+            }),
+        );
+        return out;
+    }
+
+    // Chunks of up to 12 stops (10 intermediates) sharing their end points.
+    const CHUNK = 12;
+    const jobs: Promise<void>[] = [];
+    for (let start = 0; start < stops.length - 1; start += CHUNK - 1) {
+        const chunk = stops.slice(start, start + CHUNK);
+        jobs.push(
+            (async () => {
+                const legs = await routeLegs(chunk, mode);
+                legs?.forEach((leg, j) => {
+                    out[start + j] = tag(start + j, leg);
+                });
+            })(),
+        );
+    }
+    await Promise.all(jobs);
+    return out;
+}
+
+function haversineKmPlain(a: { lat: number; lng: number }, b: { lat: number; lng: number }): number {
+    const R = 6371;
+    const dLat = ((b.lat - a.lat) * Math.PI) / 180;
+    const dLng = ((b.lng - a.lng) * Math.PI) / 180;
+    const s = Math.sin(dLat / 2) ** 2 + Math.cos((a.lat * Math.PI) / 180) * Math.cos((b.lat * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(s));
 }
 
 // ─── Tool Declarations for Gemini Function Calling ───
@@ -935,13 +1243,14 @@ export const toolDeclarations = [
     },
     {
         name: 'searchFlights',
-        description: 'Search real flights between airports via Amadeus. Use IATA codes (e.g. HEL, LHR, JFK). Returns prices, airlines, times.',
+        description: 'Search real flights (Aviasales recent prices + Duffel live fares when configured). IATA codes or city names. Returns ranked options (best/cheapest/fastest), a short summary and affiliate booking links.',
         parameters: {
             type: 'object' as const,
             properties: {
                 originCode: { type: 'string' as const, description: '3-letter IATA airport code' },
                 destinationCode: { type: 'string' as const, description: '3-letter IATA airport code' },
                 departureDate: { type: 'string' as const, description: 'YYYY-MM-DD format' },
+                returnDate: { type: 'string' as const, description: 'Optional return date, YYYY-MM-DD' },
                 adults: { type: 'number' as const, description: 'Number of adults (default 1)' },
             },
             required: ['originCode', 'destinationCode', 'departureDate'],
@@ -949,13 +1258,14 @@ export const toolDeclarations = [
     },
     {
         name: 'searchHotels',
-        description: 'Search real hotel offers in a city via Amadeus. Use IATA city codes (e.g. HEL, PAR, TYO). Returns hotel names, prices.',
+        description: 'Search real hotels with live rates (LiteAPI) in a city. Returns ranked options (best value/cheapest/top rated/closest), a short summary and affiliate booking links.',
         parameters: {
             type: 'object' as const,
             properties: {
-                cityCode: { type: 'string' as const, description: '3-letter IATA city code' },
+                cityCode: { type: 'string' as const, description: 'City name (e.g. "Barcelona")' },
                 checkInDate: { type: 'string' as const, description: 'YYYY-MM-DD format' },
-                adults: { type: 'number' as const, description: 'Number of adults (default 1)' },
+                checkOutDate: { type: 'string' as const, description: 'YYYY-MM-DD format (default: one night)' },
+                adults: { type: 'number' as const, description: 'Number of adults (default 2)' },
             },
             required: ['cityCode', 'checkInDate'],
         },
@@ -1047,7 +1357,7 @@ export const toolDeclarations = [
     },
     {
         name: 'searchDuffelFlights',
-        description: 'Search premium flights via Duffel API. Returns real-time pricing and deep links.',
+        description: 'Same as searchFlights (kept for older prompts).',
         parameters: {
             type: 'object' as const,
             properties: {
@@ -1075,7 +1385,7 @@ export const toolDeclarations = [
     },
     {
         name: 'searchTravelpayoutsFlights',
-        description: 'Search for multi-carrier flight prices and trends via Travelpayouts. Returns monetizable affiliate links for commission-based booking.',
+        description: 'Same as searchFlights (kept for older prompts).',
         parameters: {
             type: 'object' as const,
             properties: {
@@ -1085,19 +1395,6 @@ export const toolDeclarations = [
                 currency: { type: 'string' as const, description: 'Preferred currency (e.g. USD)' },
             },
             required: ['origin', 'destination', 'departureDate'],
-        },
-    },
-    {
-        name: 'searchTravelpayoutsHotels',
-        description: 'Find affordable hotel offers and deals in a city via Travelpayouts/Hotellook. Returns monetizable links for commissions.',
-        parameters: {
-            type: 'object' as const,
-            properties: {
-                cityName: { type: 'string' as const, description: 'City name' },
-                checkIn: { type: 'string' as const, description: 'YYYY-MM-DD' },
-                checkOut: { type: 'string' as const, description: 'YYYY-MM-DD' },
-            },
-            required: ['cityName', 'checkIn', 'checkOut'],
         },
     },
     {
@@ -1117,49 +1414,6 @@ export const toolDeclarations = [
     },
 ];
 
-
-// ─── Duffel Search ───
-export async function duffelSearchFlights(params: any) {
-    const DUFFEL_TOKEN = process.env.DUFFEL_TOKEN;
-
-    try {
-        // ✅ If no API key → use fallback (prevents crash)
-        if (!DUFFEL_TOKEN) {
-            return []; // not configured → caller uses labelled price estimates
-        }
-
-        // ✅ Dynamic import (safe for Next.js)
-        const { Duffel } = await import('@duffel/api');
-        const duffel = new Duffel({ token: DUFFEL_TOKEN });
-
-        const response = await duffel.offerRequests.create({
-            slices: [{
-                origin: params.originCode,
-                destination: params.destinationCode,
-                departure_date: params.departureDate,
-            } as any],
-            passengers: Array(params.adults || 1).fill({ type: 'adult' }),
-            cabin_class: 'economy',
-        });
-
-        return response.data.offers.slice(0, 5).map((offer: any) => ({
-            from: params.originCode,
-            to: params.destinationCode,
-            price: parseFloat(offer.total_amount),
-            date: params.departureDate,
-            airline: offer.owner?.name || "Unknown",
-            duration: offer.slices?.[0]?.duration || "N/A",
-            stops: (offer.slices?.[0]?.segments?.length || 1) - 1,
-            source: 'Duffel',
-            bookingUrl: `https://duffel.com/book/${offer.id}`,
-        }));
-
-    } catch (err: any) {
-        console.warn('[Duffel] Search failed:', err.message);
-
-        return []; // caller falls back to labelled price estimates
-    }
-}
 
 // ─── RapidAPI Airbnb Search ───
 async function rapidApiSearchAirbnb(params: any) {
@@ -1183,6 +1437,7 @@ async function rapidApiSearchAirbnb(params: any) {
         };
 
         const response = await axios.request(options);
+        logApiCall({ provider: 'rapidapi', endpoint: 'airbnb' });
         return (response.data.results || []).slice(0, 5).map((item: any) => ({
             city: params.location,
             name: item.name,
@@ -1202,42 +1457,12 @@ async function rapidApiSearchAirbnb(params: any) {
 
 
 
-async function searchGoogleFlightsApify(params: any) {
-    return null;
-}
-
-async function searchGoogleHotelsApify(params: any) {
-    return null;
-}
-
 // ─── Tool Executor ───
 // Takes a tool name and args, calls the right API, and returns results
 
 export async function executeTool(name: string, args: Record<string, any>): Promise<any> {
     try {
         switch (name) {
-            case 'searchGoogleFlights': {
-                const results = await searchGoogleFlightsApify({
-                    origin: args.origin,
-                    destination: args.destination,
-                    departureDate: args.departureDate,
-                    returnDate: args.returnDate,
-                    currency: args.currency
-                });
-                if (!results) return { status: 'unavailable', message: 'Apify Google Flights search failed.' };
-                return { status: 'success', flights: results, source: 'Google Flights (Apify)' };
-            }
-
-            case 'searchGoogleHotels': {
-                const results = await searchGoogleHotelsApify({
-                    location: args.location,
-                    checkIn: args.checkIn,
-                    checkOut: args.checkOut,
-                    currency: args.currency
-                });
-                if (!results) return { status: 'unavailable', message: 'Apify Google Hotels search failed.' };
-                return { status: 'success', hotels: results, source: 'Google Hotels (Apify)' };
-            }
             case 'searchPlaces': {
                 const results = await googleTextSearch(args.query);
                 if (!results) return { status: 'error', message: 'No places found for this query.' };
@@ -1250,51 +1475,67 @@ export async function executeTool(name: string, args: Record<string, any>): Prom
                 return { status: 'success', places: results, source: 'Google Maps Nearby' };
             }
 
-            case 'searchFlights': {
-                if (!amadeus) return { status: 'unavailable', message: 'Flight search not configured. Use approximate data.' };
-                const response = await amadeus.shopping.flightOffersSearch.get({
-                    originLocationCode: (args.originCode || '').toUpperCase(),
-                    destinationLocationCode: (args.destinationCode || '').toUpperCase(),
-                    departureDate: args.departureDate,
+            case 'searchFlights':
+            case 'searchDuffelFlights':
+            case 'searchTravelpayoutsFlights': {
+                const result = await searchFlights({
+                    origin: args.originCode || args.origin,
+                    destination: args.destinationCode || args.destination,
+                    departDate: args.departureDate,
+                    returnDate: args.returnDate || null,
                     adults: args.adults || 1,
-                    max: 5,
-                    currencyCode: 'USD',
+                    currency: args.currency || 'USD',
+                    surface: 'trip-flights',
                 });
-                const flights = (response.data || []).map((f: any) => ({
-                    price: f.price?.total ? `$${f.price.total}` : 'N/A',
-                    airline: f.validatingAirlineCodes?.[0] || 'Unknown',
-                    departure: f.itineraries?.[0]?.segments?.[0]?.departure?.iataCode,
-                    arrival: f.itineraries?.[0]?.segments?.slice(-1)?.[0]?.arrival?.iataCode,
-                    departureTime: f.itineraries?.[0]?.segments?.[0]?.departure?.at,
-                    stops: (f.itineraries?.[0]?.segments?.length || 1) - 1,
-                    duration: f.itineraries?.[0]?.duration,
-                }));
-                return { status: 'success', flights };
+                if (!result.options.length) return { status: 'unavailable', message: result.meta.warnings.join(' ') || 'No flights found.' };
+                return {
+                    status: 'success',
+                    summary: result.analysis.verdict,
+                    flights: result.options.slice(0, 8).map((f) => ({
+                        price: f.pricePerPerson,
+                        currency: f.currency,
+                        airline: f.airlineNames.join(' + '),
+                        departure: f.outbound.from,
+                        arrival: f.outbound.to,
+                        departureTime: f.outbound.departAt,
+                        stops: f.stops,
+                        durationMin: f.totalDurationMin,
+                        tags: f.tags,
+                        live: f.isLive,
+                        bookingUrl: f.book.goUrl,
+                    })),
+                    source: result.meta.sources.join(', '),
+                };
             }
 
             case 'searchHotels': {
-                if (!amadeus) return { status: 'unavailable', message: 'Hotel search not configured. Use approximate data.' };
-                const hotelList = await amadeus.referenceData.locations.hotels.byCity.get({
-                    cityCode: (args.cityCode || '').toUpperCase(),
-                    radius: 30,
-                    radiusUnit: 'KM',
-                    hotelSource: 'ALL',
+                const checkIn = args.checkInDate;
+                const checkOut = args.checkOutDate || new Date(Date.parse(`${checkIn}T12:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+                const result = await searchHotels({
+                    destination: args.cityName || args.cityCode,
+                    checkIn,
+                    checkOut,
+                    adults: args.adults || 2,
+                    currency: args.currency || 'USD',
+                    surface: 'trip-hotels',
                 });
-                const hotelIds = (hotelList.data || []).slice(0, 8).map((h: any) => h.hotelId).join(',');
-                if (!hotelIds) return { status: 'success', hotels: [], message: 'No hotels found.' };
-                const offers = await amadeus.shopping.hotelOffersSearch.get({
-                    hotelIds,
-                    adults: args.adults || 1,
-                    checkInDate: args.checkInDate,
-                    roomQuantity: 1,
-                    currency: 'USD',
-                });
-                const hotels = (offers.data || []).map((h: any) => ({
-                    name: h.hotel?.name || 'Unknown Hotel',
-                    pricePerNight: h.offers?.[0]?.price?.total ? `$${h.offers[0].price.total}` : 'N/A',
-                    roomType: h.offers?.[0]?.room?.description?.text || 'Standard Room',
-                }));
-                return { status: 'success', hotels };
+                if (!result.options.length) return { status: 'unavailable', message: result.meta.warnings.join(' ') || 'No hotels found.' };
+                return {
+                    status: 'success',
+                    summary: result.analysis.verdict,
+                    hotels: result.options.slice(0, 8).map((h) => ({
+                        name: h.name,
+                        pricePerNight: h.pricePerNight,
+                        currency: h.currency,
+                        reviewScore: h.reviewScore,
+                        stars: h.stars,
+                        distanceKm: h.distanceKm,
+                        refundable: h.refundable,
+                        tags: h.tags,
+                        bookingUrl: h.book.goUrl,
+                    })),
+                    source: result.meta.sources.join(', '),
+                };
             }
 
             case 'getPlacePhotosAndDetails': {
@@ -1349,39 +1590,11 @@ export async function executeTool(name: string, args: Record<string, any>): Prom
                 return { status: 'success', hotels: results, source: 'Kiwi' };
             }
 
-            case 'searchDuffelFlights': {
-                const results = await duffelSearchFlights(args);
-                if (!results) return { status: 'unavailable', message: 'Duffel flight search failed.' };
-                return { status: 'success', flights: results, source: 'Duffel' };
-            }
-
             case 'searchAirbnb': {
                 const results = await rapidApiSearchAirbnb(args);
                 if (!results) return { status: 'unavailable', message: 'Airbnb search failed.' };
                 return { status: 'success', hotels: results, source: 'Airbnb' };
             }
-
-            case 'searchTravelpayoutsFlights': {
-                const results = await travelpayoutsSearchFlights({
-                    origin: args.origin,
-                    destination: args.destination,
-                    departureDate: args.departureDate,
-                    currency: args.currency,
-                });
-                if (!results) return { status: 'unavailable', message: 'Travelpayouts flight search failed or returned no data.' };
-                return { status: 'success', flights: results, source: 'Travelpayouts' };
-            }
-
-            case 'searchTravelpayoutsHotels': {
-                const results = await travelpayoutsSearchHotels({
-                    cityName: args.cityName,
-                    checkIn: args.checkIn,
-                    checkOut: args.checkOut,
-                });
-                if (!results) return { status: 'unavailable', message: 'Travelpayouts hotel search failed.' };
-                return { status: 'success', hotels: results, source: 'Travelpayouts' };
-            }
-
 
             case 'calculateTravelTime': {
                 const result = await calculateTravelTime({

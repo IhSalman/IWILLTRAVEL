@@ -19,6 +19,8 @@ const PRIMARY_LINKS = [
 ];
 
 const TOOL_LINKS = [
+    { href: '/flight-search', label: 'Flight search', note: 'Cheapest, fastest and best fares' },
+    { href: '/hotel-search', label: 'Hotel search', note: 'Live rates, ranked for you' },
     { href: '/flights', label: 'Live flights', note: 'Planes, routes and airports now' },
     { href: '/airports', label: 'Airports', note: 'Departures, delays and services' },
     { href: '/compensation', label: 'Delay compensation', note: 'EU261 & UK261 checker' },

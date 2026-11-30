@@ -19,17 +19,22 @@ import RoadmapTab from './RoadmapTab';
 import FlightAnalysisTab from './FlightAnalysisTab';
 import HotelAnalysisTab from './HotelAnalysisTab';
 import { ESGBadge } from './ESGBadge';
+import { DayMeals, QualityChips, VerificationBadge, placeMapsUrl, type MealInfo, type QualityReportInfo, type VerificationInfo } from './VerifiedBits';
 import type { PlaceResearch } from '@/app/api/research-place/route';
 import { Link } from '@/i18n/routing';
 import { toast } from 'sonner';
 
 // ── TYPES ──────────────────────────────────────────────────────────────────
 
-interface ResourceLink { label: string; url: string; rating?: number; lat?: number; lng?: number; }
+interface ResourceLink { label: string; url: string; rating?: number; lat?: number; lng?: number; placeId?: string; }
 
 interface Activity {
     time: string;
     title: string;
+    placeId?: string;
+    googleMapsUri?: string | null;
+    verification?: VerificationInfo;
+    wikipediaUrl?: string;
     description: string;
     duration?: string;
     cost?: string;
@@ -63,6 +68,7 @@ interface DayResources {
     whereToEat?: ResourceLink[];
     experiences?: ResourceLink[];
     transportTip?: string;
+    notes?: string[];
 }
 
 interface Day {
@@ -78,6 +84,9 @@ interface Day {
     activities: Activity[];
     dayResources?: DayResources;
     dayLinks?: ResourceLink[];
+    meals?: { lunch?: MealInfo | null; dinner?: MealInfo | null } | null;
+    arrival?: { fromCity: string; toCity: string; mode: string; minutes?: number; distanceKm?: number; transitLines?: string[] };
+    route?: { mode: 'WALK' | 'DRIVE' | 'TRANSIT'; legs: ({ fromPlaceId: string; toPlaceId: string; minutes: number; distanceKm: number; polyline?: string; mode: string } | null)[] };
 }
 
 interface RealityItem {
@@ -148,8 +157,10 @@ interface Itinerary {
         savingTips?: string[];
     };
     esgReport?: any;
+    qualityReport?: QualityReportInfo;
     blackboardState?: {
         truthPool?: any[];
+        destination?: { label: string; name: string; countryCode: string; placeId?: string };
         groundingSource?: string;
         weather?: Record<string, any>;
         currency?: { base?: string; rates?: Record<string, number> };
@@ -218,7 +229,8 @@ function normalizeActivity(raw: any, fallbackTime = 'Morning'): Activity {
     const transitToNextMinutes = typeof raw.transitToNextMinutes === 'number' ? raw.transitToNextMinutes : undefined;
     const transitToNextMode = typeof raw.transitToNextMode === 'string' ? raw.transitToNextMode : undefined;
     const transitToNextKm = typeof raw.transitToNextKm === 'number' ? raw.transitToNextKm : undefined;
-    const mealNearby = safeStr(raw.mealNearby, '');
+    // Restaurant suggestions written by the AI are never shown: meals come from verified data.
+    const mealNearby = '';
     const accessibilityNote = safeStr(raw.accessibilityNote, '');
     const airQuality = raw.airQuality;
     const category = safeStr(raw.category, '');
@@ -235,9 +247,18 @@ function normalizeActivity(raw: any, fallbackTime = 'Morning'): Activity {
         openingHours = raw.openingHours.map((h: unknown) => safeStr(h)).filter(Boolean);
     }
 
+    const verification =
+        raw.verification && typeof raw.verification === 'object' && typeof raw.verification.status === 'string'
+            ? (raw.verification as VerificationInfo)
+            : undefined;
+
     return {
         time,
         title,
+        placeId: typeof raw.placeId === 'string' && raw.placeId ? raw.placeId : undefined,
+        googleMapsUri: typeof raw.googleMapsUri === 'string' ? raw.googleMapsUri : null,
+        verification,
+        wikipediaUrl: typeof raw.wikipediaUrl === 'string' ? raw.wikipediaUrl : undefined,
         description,
         duration: duration || undefined,
         cost: cost || undefined,
@@ -430,31 +451,45 @@ export default function ItineraryTabs({
         setExpandedDays([]);
     };
 
-    // ── Instant 1-Click Local Activity Swap from Truth Pool ──────────────────
+    // ── Instant 1-Click Local Activity Swap from the verified venue pool ──────
     const handleSwapStopFromTruthPool = (dayIndex: number, actIndex: number) => {
         const pool: any[] = itinerary.blackboardState?.truthPool || [];
-        const usedTitles = new Set(
-            itinerary.days.flatMap((d) => d.activities.map((a) => safeStr(a.title).toLowerCase()))
-        );
-        const candidate = pool.find(
-            (v) => v?.name && !usedTitles.has(String(v.name).toLowerCase())
-        );
+        const usedIds = new Set(itinerary.days.flatMap((d) => d.activities.map((a) => a.placeId).filter(Boolean)));
+        const usedTitles = new Set(itinerary.days.flatMap((d) => d.activities.map((a) => safeStr(a.title).toLowerCase())));
+        const currentAct = itinerary.days[dayIndex].activities[actIndex];
+        const dayStops = itinerary.days[dayIndex].activities.filter((a) => typeof a.lat === 'number' && typeof a.lng === 'number');
+        const centre = dayStops.length
+            ? { lat: dayStops.reduce((t, a) => t + a.lat!, 0) / dayStops.length, lng: dayStops.reduce((t, a) => t + a.lng!, 0) / dayStops.length }
+            : null;
+        const distKm = (v: any) =>
+            centre && typeof v.lat === 'number'
+                ? Math.hypot((v.lat - centre.lat) * 111, (v.lng - centre.lng) * 111 * Math.cos((centre.lat * Math.PI) / 180))
+                : Infinity;
+        // Nearest unused verified venue to this day's stops, so the day stays in one area.
+        const candidate = pool
+            .filter((v) => v?.name && v?.placeId && !usedIds.has(v.placeId) && !usedTitles.has(String(v.name).toLowerCase()))
+            .sort((a, b) => distKm(a) - distKm(b))[0];
         if (!candidate) {
-            toast.info('Use the "Trip Co-Pilot" button at bottom-right to search Google Places for more custom swaps!');
+            toast.info('No more verified places nearby. Use the Trip Co-Pilot to search for more.');
             return;
         }
-        const currentAct = itinerary.days[dayIndex].activities[actIndex];
         const swappedAct: Activity = {
-            ...currentAct,
+            time: currentAct.time,
             title: candidate.name,
-            address: candidate.address || destination,
-            rating: candidate.rating || 4.5,
-            totalRatings: candidate.totalRatings || 180,
-            lat: candidate.lat ?? currentAct.lat,
-            lng: candidate.lng ?? currentAct.lng,
-            category: candidate.types?.[0] || currentAct.category || 'Attraction',
-            description: `API-verified alternative from your ${destination} Truth Pool (${candidate.rating || 4.5}★). Located at ${candidate.address || destination}.`,
-            scheduleAdjustmentNote: `Swapped in for "${currentAct.title}" from Verified Truth Pool`,
+            placeId: candidate.placeId,
+            googleMapsUri: candidate.googleMapsUri || null,
+            verification: { status: 'verified', sources: ['google_places'], checks: ['in_area', 'in_country'], checkedAt: itinerary.blackboardState?.lastVerifiedAt },
+            description: '',
+            address: candidate.address || '',
+            rating: typeof candidate.rating === 'number' ? candidate.rating : 0,
+            totalRatings: typeof candidate.totalRatings === 'number' ? candidate.totalRatings : 0,
+            lat: candidate.lat,
+            lng: candidate.lng,
+            category: safeStr(candidate.primaryType || candidate.types?.[0], '').replace(/_/g, ' '),
+            openingHours: [],
+            openingHoursVerified: false,
+            scheduleAdjustmentNote: `Swapped in for "${currentAct.title}". Check opening hours before you go.`,
+            source: 'Google Maps',
         };
 
         setLocalItinerary((prev) => {
@@ -464,7 +499,7 @@ export default function ItineraryTabs({
             nextDays[dayIndex] = { ...nextDays[dayIndex], activities: nextActs };
             return { ...prev, days: nextDays };
         });
-        toast.success(`Swapped "${currentAct.title}" → "${candidate.name}" (${candidate.rating || 4.5}★)!`);
+        toast.success(`Swapped "${currentAct.title}" for "${candidate.name}".`);
     };
 
     // ── 1-Click .ics Calendar Export ─────────────────────────────────────────
@@ -526,21 +561,14 @@ export default function ItineraryTabs({
 
     const mapsEmbedKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_EMBED_KEY || '';
 
-    const headerPoints = itinerary?.days?.flatMap(d => d.activities).filter(a => a.lat && a.lng) || [];
-    const routePoints = headerPoints.filter(p => !p.title?.toLowerCase().includes('hotel') && !p.title?.toLowerCase().includes('dinner'));
-
+    // Header preview: the destination itself (free Embed API). The full trip routes,
+    // in the right travel mode, are on the Map tab.
+    const destPlace = itinerary?.blackboardState?.destination as { placeId?: string; label?: string } | undefined;
     let headerMapUrl = '';
     if (mapsEmbedKey) {
-        if (routePoints.length >= 2) {
-            const origin = `${routePoints[0].lat},${routePoints[0].lng}`;
-            const dest = `${routePoints[routePoints.length - 1].lat},${routePoints[routePoints.length - 1].lng}`;
-            const waypoints = routePoints.slice(1, -1).slice(0, 20).map(p => `${p.lat},${p.lng}`).join('%7C');
-            headerMapUrl = `https://www.google.com/maps/embed/v1/directions?key=${mapsEmbedKey}&origin=${origin}&destination=${dest}${waypoints ? `&waypoints=${waypoints}` : ''}`;
-        } else if (routePoints.length === 1) {
-            headerMapUrl = `https://www.google.com/maps/embed/v1/place?key=${mapsEmbedKey}&q=${routePoints[0].lat},${routePoints[0].lng}`;
-        } else {
-            headerMapUrl = `https://www.google.com/maps/embed/v1/search?key=${mapsEmbedKey}&q=${encodeURIComponent(destination)}`;
-        }
+        headerMapUrl = destPlace?.placeId
+            ? `https://www.google.com/maps/embed/v1/place?key=${mapsEmbedKey}&q=place_id:${encodeURIComponent(destPlace.placeId)}`
+            : `https://www.google.com/maps/embed/v1/search?key=${mapsEmbedKey}&q=${encodeURIComponent(destination)}`;
     }
 
     if (!itinerary || !Array.isArray(itinerary.days) || itinerary.days.length === 0) {
@@ -766,12 +794,7 @@ export default function ItineraryTabs({
                     <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
                         <div className="space-y-2">
                             <div className="flex flex-wrap items-center gap-2">
-                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-white/[0.1] text-xs text-slate-300">
-                                    <Shield className="w-3 h-3 text-sage-400" /> Verified places
-                                </span>
-                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-white/[0.1] text-xs text-slate-300">
-                                    <Zap className="w-3 h-3 text-sunrise-300" /> Hours & routes checked
-                                </span>
+                                <QualityChips report={itinerary.qualityReport} />
                                 {itinerary.esgReport && (
                                     <button type="button" onClick={() => setActiveTab('score')}>
                                         <ESGBadge report={itinerary.esgReport} compact />
@@ -1105,6 +1128,21 @@ export default function ItineraryTabs({
                                                     className="overflow-hidden"
                                                 >
                                                     <div className="border-t border-white/[0.08]">
+                                                        {day.arrival && (
+                                                            <div className="mx-5 mt-4 flex items-start gap-2 p-3 rounded-xl bg-sky-500/10 border border-sky-400/25 text-xs text-sky-100">
+                                                                <Navigation className="w-3.5 h-3.5 mt-0.5 text-sky-300 flex-shrink-0" />
+                                                                <span>
+                                                                    <strong className="text-sky-200">Travel day:</strong> {day.arrival.fromCity} → {day.arrival.toCity}
+                                                                    {day.arrival.minutes
+                                                                        ? ` · about ${day.arrival.minutes >= 60 ? `${Math.floor(day.arrival.minutes / 60)} h ${day.arrival.minutes % 60} min` : `${day.arrival.minutes} min`}` +
+                                                                          ` ${day.arrival.mode === 'DRIVE' ? 'by car' : 'by public transport'}` +
+                                                                          (day.arrival.distanceKm ? ` (${day.arrival.distanceKm} km)` : '')
+                                                                        : ' · check train and bus options before you go'}
+                                                                    {day.arrival.transitLines?.length ? ` · ${day.arrival.transitLines.slice(0, 3).join(', ')}` : ''}
+                                                                    . Today starts after you arrive, with fewer stops.
+                                                                </span>
+                                                            </div>
+                                                        )}
                                                         <div className="divide-y divide-white/[0.06]">
                                                             {filteredActivities.map(({ act, origIdx }) => {
                                                                 const stopKey = `d${day.day}_a${origIdx}_${act.title}`;
@@ -1217,11 +1255,9 @@ export default function ItineraryTabs({
                                                                                             {act.totalRatings ? ` (${act.totalRatings.toLocaleString()} reviews)` : ''}
                                                                                         </div>
                                                                                     ) : <span />}
-                                                                                    {act.source && (
-                                                                                        <span className="px-2.5 py-1 rounded-full bg-black/60 backdrop-blur-md text-white/90 text-[10px] font-mono">
-                                                                                            {act.source}
-                                                                                        </span>
-                                                                                    )}
+                                                                                    <span className="px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-white/80 text-[10px]">
+                                                                                        Photo: Google
+                                                                                    </span>
                                                                                 </div>
                                                                             </div>
                                                                         )}
@@ -1256,6 +1292,11 @@ export default function ItineraryTabs({
                                                                                     </span>
                                                                                 )}
                                                                             </div>
+
+                                                                            <VerificationBadge
+                                                                                verification={act.verification}
+                                                                                destination={itinerary.blackboardState?.destination?.label}
+                                                                            />
 
                                                                             {act.scheduleAdjustmentNote && (
                                                                                 <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl border border-white/[0.1] text-xs text-slate-300">
@@ -1399,13 +1440,23 @@ export default function ItineraryTabs({
                                                                         {/* External Action Links (Google Maps & Directions) */}
                                                                         <div className="flex flex-wrap items-center gap-2 pt-1">
                                                                             <a
-                                                                                href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(act.title + (act.address ? ' ' + act.address : ''))}`}
+                                                                                href={placeMapsUrl(act)}
                                                                                 target="_blank"
                                                                                 rel="noreferrer"
                                                                                 className="inline-flex items-center gap-1.5 h-8 px-3.5 text-xs font-semibold text-white bg-sky-600/80 hover:bg-sky-500 rounded-full transition-colors"
                                                                             >
                                                                                 <MapPin className="w-3 h-3" /> View on Google Maps
                                                                             </a>
+                                                                            {act.wikipediaUrl && (
+                                                                                <a
+                                                                                    href={act.wikipediaUrl}
+                                                                                    target="_blank"
+                                                                                    rel="noreferrer"
+                                                                                    className="inline-flex items-center gap-1.5 h-8 px-3.5 text-xs font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] rounded-full transition-colors"
+                                                                                >
+                                                                                    <ExternalLink className="w-3 h-3 text-slate-300" /> Wikipedia
+                                                                                </a>
+                                                                            )}
                                                                             {act.lat && act.lng && (
                                                                                 <a
                                                                                     href={`https://www.google.com/maps/dir/?api=1&destination=${act.lat},${act.lng}`}
@@ -1440,16 +1491,18 @@ export default function ItineraryTabs({
                                                         </div>
 
                                                         {/* Day Dining & Local Experiences Footer */}
-                                                        {(resources.whereToEat?.length || resources.experiences?.length || resources.transportTip) && (
+                                                        {(day.meals || resources.whereToEat?.length || resources.experiences?.length || resources.transportTip) && (
                                                             <div className="bg-[#0b0c0f]/80 border-t border-white/[0.08] px-5 py-4">
                                                                 <p className="text-xs font-mono font-bold uppercase tracking-wider text-sky-300 mb-3">
-                                                                    Day {day.day} Verified Dining & Local Picks
+                                                                    Day {day.day} meals & nearby picks
                                                                 </p>
 
                                                                 <div className="grid sm:grid-cols-2 gap-4">
-                                                                    {resources.whereToEat?.length ? (
+                                                                    {day.meals ? (
+                                                                        <DayMeals meals={day.meals} notes={resources.notes} />
+                                                                    ) : resources.whereToEat?.length ? (
                                                                         <div>
-                                                                            <p className="text-xs font-semibold text-slate-300 mb-2">🍴 Top-Rated Restaurants Nearby</p>
+                                                                            <p className="text-xs font-semibold text-slate-300 mb-2">🍴 Restaurants nearby</p>
                                                                             <div className="space-y-1.5">
                                                                                 {resources.whereToEat.map((link, k) => (
                                                                                     <a
@@ -1538,6 +1591,8 @@ export default function ItineraryTabs({
                                 flights={(flights as any) || []}
                                 origin={originCity || flights?.[0]?.from}
                                 destination={destination}
+                                departDate={startDate}
+                                returnDate={endDate}
                             />
                         </div>
                     )}
@@ -2001,7 +2056,7 @@ export default function ItineraryTabs({
                                     <CardHeader className="pb-3">
                                         <CardTitle className="text-base text-white flex items-center gap-2">
                                             <Shield className="w-5 h-5 text-sky-300" />
-                                            DGIS 8-Agent Grounding & Schedule Verification Report
+                                            Place & schedule verification report
                                         </CardTitle>
                                     </CardHeader>
                                     <CardContent className="space-y-4">
@@ -2013,8 +2068,12 @@ export default function ItineraryTabs({
                                                 </p>
                                             </div>
                                             <div className="p-3 rounded-xl bg-[#0b0c0f]/70 border border-white/[0.08]">
-                                                <p className="text-[10px] font-mono uppercase text-slate-400">Grounding Rate</p>
-                                                <p className="text-lg font-bold text-emerald-300 font-mono">100% Verified</p>
+                                                <p className="text-[10px] font-mono uppercase text-slate-400">Places verified</p>
+                                                <p className="text-lg font-bold text-emerald-300 font-mono">
+                                                    {itinerary.qualityReport
+                                                        ? `${itinerary.qualityReport.verifiedStops}/${itinerary.qualityReport.stops}`
+                                                        : 'Not checked'}
+                                                </p>
                                             </div>
                                             <div className="p-3 rounded-xl bg-[#0b0c0f]/70 border border-white/[0.08]">
                                                 <p className="text-[10px] font-mono uppercase text-slate-400">2-Opt Route Saved</p>

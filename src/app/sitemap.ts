@@ -27,6 +27,8 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
         localized(base, '/plan-trip', { lastModified: now, changeFrequency: 'weekly', priority: 0.8 }),
         localized(base, '/discover', { lastModified: now, changeFrequency: 'weekly', priority: 0.8 }),
         localized(base, '/pricing', { lastModified: now, changeFrequency: 'monthly', priority: 0.6 }),
+        localized(base, '/flight-search', { lastModified: now, changeFrequency: 'weekly', priority: 0.8 }),
+        localized(base, '/hotel-search', { lastModified: now, changeFrequency: 'weekly', priority: 0.8 }),
         localized(base, '/flights', { lastModified: now, changeFrequency: 'daily', priority: 0.7 }),
         localized(base, '/airports', { lastModified: now, changeFrequency: 'weekly', priority: 0.6 }),
         localized(base, '/compensation', { lastModified: now, changeFrequency: 'monthly', priority: 0.6 }),
