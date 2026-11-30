@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { requirePlan } from '@/utils/require-plan';
 import { deductUsage, deductCredits } from '@/utils/usage';
+import { trackedFetch } from '@/lib/usage/api-usage';
 
 const MAX_TEXT_LENGTH = 1_000;
 
@@ -47,7 +48,7 @@ export async function POST(req: Request) {
 
         const voiceId = VOICE_MAPPING[lang] ?? VOICE_MAPPING['en'];
 
-        const response = await fetch(
+        const response = await trackedFetch(
             `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=mp3_44100_128`,
             {
                 method: 'POST',
@@ -65,7 +66,8 @@ export async function POST(req: Request) {
                         use_speaker_boost: true,
                     },
                 }),
-            }
+            },
+            { units: String(text).length, feature: 'voice' },
         );
 
         if (!response.ok) {

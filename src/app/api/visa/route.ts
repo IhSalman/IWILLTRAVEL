@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { requireAuth } from '@/utils/auth';
-import { generateContent, logAiUsage } from '@/utils/ai-config';
+import { generateContent } from '@/utils/ai-config';
 
 const ALLOWED_TYPES = new Set(['visa_lookup', 'denial_risk', 'passport_power', 'simplify', undefined]);
 const MAX_RAW_TEXT = 5_000;
@@ -117,20 +117,12 @@ Respond ONLY with valid JSON.`;
       return NextResponse.json({ error: 'Missing search parameters or text' }, { status: 400 });
     }
 
-    const result = await generateContent(prompt, { 
-      role: 'creative', 
-      json: true 
+    const result = await generateContent(prompt, {
+      role: 'creative',
+      json: true,
+      usage: { userId: authResult.user.id, feature: 'visa' },
     });
 
-    // Log AI usage
-    logAiUsage({
-      userId: authResult.user.id,
-      featureType: 'visa',
-      inputTokens: result.usage.inputTokens,
-      outputTokens: result.usage.outputTokens,
-      totalTokens: result.usage.totalTokens,
-      model: result.model,
-    }).catch(() => {});
 
     try {
       let cleanText = result.text.trim();

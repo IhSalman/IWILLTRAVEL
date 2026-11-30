@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { requireAuth } from '@/utils/auth';
-import { generateContent, logAiUsage } from '@/utils/ai-config';
+import { generateContent } from '@/utils/ai-config';
 
 const MAX_TEXT_LENGTH = 500;
 const ALLOWED_VOICES = new Set(['Puck', 'Kore', 'Charon', 'Fenrir', 'Aoede', 'Helios']);
@@ -32,22 +32,16 @@ export async function POST(req: Request) {
 
         const safeVoice = ALLOWED_VOICES.has(voice) ? voice : 'Kore';
 
-        const { audio, usage, model } = await generateContent(text.trim(), {
+        const { audio } = await generateContent(text.trim(), {
             role: 'analytical',
             modalities: ['AUDIO'],
-            speechConfig: { voiceName: safeVoice }
+            speechConfig: { voiceName: safeVoice },
+            usage: { userId: authResult.user.id, feature: 'tts' },
         });
 
         if (!audio) {
             return NextResponse.json({ error: 'No audio returned from TTS model' }, { status: 502 });
         }
-
-        logAiUsage({
-            userId: authResult.user.id,
-            featureType: 'tts',
-            ...usage,
-            model,
-        }).catch(() => {});
 
         return NextResponse.json({ audio });
     } catch (error) {

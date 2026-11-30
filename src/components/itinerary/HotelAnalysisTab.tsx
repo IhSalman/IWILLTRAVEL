@@ -1,8 +1,19 @@
 'use client';
 
-import React from 'react';
-import { Hotel, Star, MapPin, ExternalLink, Wifi, Coffee, Dumbbell, Waves, Info, TrendingDown, SparklesIcon } from 'lucide-react';
+import React, { useMemo } from 'react';
+import { Hotel, Star, MapPin, ExternalLink, Wifi, Coffee, Dumbbell, Waves, Info, TrendingDown, SparklesIcon, Search, ArrowRight } from 'lucide-react';
+import { Link } from '@/i18n/routing';
 import type { Hotel as HotelType } from '@/app/api/agent-itinerary/types';
+import type { HotelOption } from '@/lib/travel-search/types';
+import { analyzeHotels } from '@/lib/travel-search/analyze';
+import { HotelResults } from '@/components/travel-search/HotelResults';
+
+/** Pre-filled /hotel-search link for this trip. */
+function searchHref(destination?: string, checkIn?: string, checkOut?: string): string | null {
+    if (!destination || !checkIn || !checkOut) return null;
+    const q = new URLSearchParams({ dest: destination, in: checkIn.slice(0, 10), out: checkOut.slice(0, 10) });
+    return `/hotel-search?${q}`;
+}
 
 interface Props {
     hotels: HotelType[];
@@ -12,15 +23,15 @@ interface Props {
 }
 
 const TIER_CONFIG = {
-    budget: { label: 'Budget', color: '#00FFB3', bg: 'rgba(0,255,179,0.06)', border: 'rgba(0,255,179,0.2)', stars: 2 },
-    'mid-range': { label: 'Best Value', color: '#00D4FF', bg: 'rgba(0,212,255,0.06)', border: 'rgba(0,212,255,0.2)', stars: 3 },
+    budget: { label: 'Budget', color: '#80ad88', bg: 'rgba(0,255,179,0.06)', border: 'rgba(0,255,179,0.2)', stars: 2 },
+    'mid-range': { label: 'Best Value', color: '#f3b87f', bg: 'rgba(0,212,255,0.06)', border: 'rgba(0,212,255,0.2)', stars: 3 },
     luxury: { label: 'Luxury', color: '#8B5CF6', bg: 'rgba(139,92,246,0.06)', border: 'rgba(139,92,246,0.2)', stars: 5 },
 };
 
 const TAG_CONFIG = {
-    cheapest: { label: '🏷️ Cheapest', color: '#00FFB3' },
-    'best-value': { label: '⭐ Best Value', color: '#00D4FF' },
-    'best-rated': { label: '🏆 Top Rated', color: '#FFB300' },
+    cheapest: { label: '🏷️ Cheapest', color: '#80ad88' },
+    'best-value': { label: '⭐ Best Value', color: '#f3b87f' },
+    'best-rated': { label: '🏆 Top Rated', color: '#ee9d57' },
 };
 
 const AMENITY_ICONS: Record<string, React.ReactNode> = {
@@ -34,6 +45,24 @@ const AMENITY_ICONS: Record<string, React.ReactNode> = {
 };
 
 export default function HotelAnalysisTab({ hotels, destination, checkIn, checkOut }: Props) {
+    const href = searchHref(destination, checkIn, checkOut);
+    const options = useMemo(() => (hotels || []).map((h) => h.option).filter((o): o is HotelOption => !!o), [hotels]);
+    const currency = options[0]?.currency || 'USD';
+    const analysis = useMemo(() => analyzeHotels(options, { currency }), [options, currency]);
+
+    if (options.length > 0) {
+        return (
+            <div className="space-y-4">
+                <HotelResults options={options} analysis={analysis} currency={currency} limit={5} seeAllHref={href || undefined} showFilters={false} />
+                {href && (
+                    <Link href={href} className="inline-flex items-center gap-1.5 text-sm text-sky-300 hover:text-sky-200">
+                        Filter, sort or see every hotel <ArrowRight className="h-4 w-4" />
+                    </Link>
+                )}
+            </div>
+        );
+    }
+
     if (!hotels || hotels.length === 0) {
         return (
             <div className="flex flex-col items-center justify-center py-16 text-center">
@@ -45,15 +74,11 @@ export default function HotelAnalysisTab({ hotels, destination, checkIn, checkOu
                     Enable <strong className="text-white/50">Hotel Search</strong> in Step 8 to get curated accommodation options for your trip.
                 </p>
                 <div className="flex flex-wrap gap-3 justify-center">
-                    <a href={`https://www.booking.com/searchresults.html?ss=${encodeURIComponent(destination || 'your destination')}`}
-                        target="_blank" rel="noreferrer"
-                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-700 text-white text-sm font-bold hover:bg-blue-800 transition-colors">
-                        <ExternalLink className="h-4 w-4" /> Search Booking.com
-                    </a>
-                    <a href="https://www.airbnb.com" target="_blank" rel="noreferrer"
-                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-rose-500 text-white text-sm font-bold hover:bg-rose-600 transition-colors">
-                        <ExternalLink className="h-4 w-4" /> Search Airbnb
-                    </a>
+                    {href && (
+                        <Link href={href} className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-sky-600 text-white text-sm font-bold hover:bg-sky-700 transition-colors">
+                            <Search className="h-4 w-4" /> Search real hotel prices
+                        </Link>
+                    )}
                 </div>
             </div>
         );
@@ -72,8 +97,13 @@ export default function HotelAnalysisTab({ hotels, destination, checkIn, checkOu
                     <div>
                         <p className="text-amber-400 font-semibold text-sm">Price Estimates</p>
                         <p className="text-amber-400/70 text-xs mt-0.5 leading-relaxed">
-                            These are price estimates for your travel dates. Click <strong>"Book Now"</strong> on any option to see live availability and confirmed rates on booking platforms.
+                            We couldn't load live rates for this trip, so these are rough estimates. Search real hotels to compare actual prices.
                         </p>
+                        {href && (
+                            <Link href={href} className="mt-3 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-sky-600 text-white text-xs font-bold hover:bg-sky-700 transition-colors">
+                                <Search className="h-3.5 w-3.5" /> Search real hotel prices
+                            </Link>
+                        )}
                     </div>
                 </div>
             )}
@@ -86,7 +116,7 @@ export default function HotelAnalysisTab({ hotels, destination, checkIn, checkOu
                 </div>
                 <div className="p-4 rounded-2xl bg-white/5 border border-white/10 text-center">
                     <p className="text-xs text-white/30 uppercase tracking-widest mb-1">From</p>
-                    <p className="text-2xl font-black text-[#00FFB3]">${cheapest.price}<span className="text-sm font-normal text-white/40">/night</span></p>
+                    <p className="text-2xl font-black text-[#80ad88]">${cheapest.price}<span className="text-sm font-normal text-white/40">/night</span></p>
                 </div>
                 <div className="p-4 rounded-2xl bg-white/5 border border-white/10 text-center">
                     <p className="text-xs text-white/30 uppercase tracking-widest mb-1">Avg/Night</p>
@@ -99,7 +129,7 @@ export default function HotelAnalysisTab({ hotels, destination, checkIn, checkOu
                 {hotels.map((hotel, idx) => {
                     const tier = (hotel.tier || (idx === 0 ? 'budget' : idx === 1 ? 'mid-range' : 'luxury')) as keyof typeof TIER_CONFIG;
                     const cfg = TIER_CONFIG[tier] || TIER_CONFIG['mid-range'];
-                    const tagCfg = hotel.tag ? TAG_CONFIG[hotel.tag] : null;
+                    const tagCfg = hotel.tag && (hotel.tag in TAG_CONFIG) ? TAG_CONFIG[hotel.tag as keyof typeof TAG_CONFIG] : null;
                     const links = hotel.comparisonLinks;
                     const stars = hotel.stars || cfg.stars;
 
@@ -221,7 +251,7 @@ export default function HotelAnalysisTab({ hotels, destination, checkIn, checkOu
             {/* Booking Tips */}
             <div className="p-4 rounded-2xl bg-white/3 border border-white/5">
                 <p className="text-xs font-bold text-white/40 uppercase tracking-widest mb-3 flex items-center gap-2">
-                    <Hotel className="w-3.5 h-3.5 text-[#FFB300]" /> Booking Tips
+                    <Hotel className="w-3.5 h-3.5 text-[#ee9d57]" /> Booking Tips
                 </p>
                 <ul className="space-y-1.5">
                     {[
@@ -231,7 +261,7 @@ export default function HotelAnalysisTab({ hotels, destination, checkIn, checkOu
                         'Look for stays with free breakfast — it often saves more than you think',
                     ].map((tip, i) => (
                         <li key={i} className="text-xs text-white/40 flex items-start gap-2">
-                            <span className="text-[#FFB300] flex-shrink-0 mt-0.5">›</span> {tip}
+                            <span className="text-[#ee9d57] flex-shrink-0 mt-0.5">›</span> {tip}
                         </li>
                     ))}
                 </ul>

@@ -1,524 +1,342 @@
 'use client';
 
-import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
-import { Navigation, Maximize2, Layers, Route, MapPin } from 'lucide-react';
+/**
+ * Trip route map (Google Maps JavaScript API).
+ *
+ * Draws the routes stored with the itinerary — the same routes the travel
+ * times were computed from, in the trip's travel mode — instead of asking
+ * Google for new (driving) directions in the browser. That makes the map
+ * consistent with the plan, cheaper, and free of stale-route races.
+ * Legs without a stored route are drawn as dashed straight lines.
+ */
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Navigation, Maximize2, Minimize2, Layers, Route, MapPin, LocateFixed } from 'lucide-react';
+import { dayColor } from './route-links';
 
 const GOOGLE_MAPS_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_EMBED_KEY || '';
+const MAP_ID = process.env.NEXT_PUBLIC_GOOGLE_MAP_ID || '';
 
-export interface MapPoint {
-    id: number | null;
+export type MapStopKind = 'stop' | 'lunch' | 'dinner' | 'extra';
+
+export interface MapStop {
+    key: string;
+    day: number;
+    /** Stop number within its day (matches the list); 0 for meals/extras. */
+    seq: number;
+    kind: MapStopKind;
     lat: number;
     lng: number;
     title: string;
-    description: string;
-    day: number;
-    type: 'activity' | 'restaurant' | 'experience';
-    url?: string;
     time?: string;
+    subtitle?: string;
+    url: string;
+    directionsUrl?: string;
+    rating?: number;
+    verified?: boolean;
+}
+
+export interface MapLeg {
+    from: { lat: number; lng: number };
+    to: { lat: number; lng: number };
+    /** Encoded polyline (Google format); missing → dashed straight line. */
+    path?: string;
+    minutes?: number;
+    km?: number;
+}
+
+export interface MapDayRoute {
+    day: number;
+    mode: 'WALK' | 'DRIVE' | 'TRANSIT';
+    legs: MapLeg[];
 }
 
 interface Props {
-    points: MapPoint[];
-}
-
-// Day palette — each day gets a distinct color for its markers + route segment
-const DAY_COLORS = [
-    '#6366f1', // indigo
-    '#f59e0b', // amber
-    '#10b981', // emerald
-    '#ef4444', // red
-    '#3b82f6', // blue
-    '#a855f7', // purple
-    '#ec4899', // pink
-    '#14b8a6', // teal
-    '#f97316', // orange
-    '#84cc16', // lime
-];
-
-function getDayColor(day: number) {
-    return DAY_COLORS[(day - 1) % DAY_COLORS.length];
-}
-
-function markerSvg(label: string, color: string, isRestaurant = false, isExperience = false): string {
-    const icon = isRestaurant ? '🍴' : isExperience ? '✦' : label;
-    const bg = isRestaurant ? '#f97316' : isExperience ? '#a855f7' : color;
-    return `
-        <div style="
-            background: ${bg};
-            width: 32px; height: 32px;
-            border-radius: 50% 50% 50% 4px;
-            transform: rotate(-45deg);
-            border: 2px solid white;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-            display: flex; align-items: center; justify-content: center;
-            cursor: pointer;
-            transition: all 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275);
-        " onmouseover="this.style.transform='rotate(-45deg) scale(1.15)'; this.style.boxShadow='0 6px 16px rgba(0,0,0,0.2)';" 
-          onmouseout="this.style.transform='rotate(-45deg) scale(1)'; this.style.boxShadow='0 4px 12px rgba(0,0,0,0.15)';">
-            <span style="
-                transform: rotate(45deg);
-                font-size: ${isRestaurant || isExperience ? '13px' : '10px'};
-                font-weight: 800;
-                color: white;
-                line-height: 1;
-                user-select: none;
-            ">${icon}</span>
-        </div>
-    `;
+    stops: MapStop[];
+    routes: MapDayRoute[];
+    selectedDay: number | null;
+    onSelectDay: (day: number | null) => void;
+    focusedKey?: string | null;
+    onFocus?: (key: string) => void;
 }
 
 declare global {
     interface Window {
         google: any;
-        initGoogleMapsCallback: () => void;
+        __iwtMapsLoading?: Promise<void>;
     }
 }
-
-let scriptLoaded = false;
-let scriptLoading = false;
-const loadCallbacks: Array<() => void> = [];
 
 function loadGoogleMaps(apiKey: string): Promise<void> {
-    return new Promise((resolve) => {
-        if (scriptLoaded && window.google && window.google.maps) { resolve(); return; }
-        loadCallbacks.push(resolve);
-        if (scriptLoading) return;
-        scriptLoading = true;
-        window.initGoogleMapsCallback = () => {
-            scriptLoaded = true;
-            scriptLoading = false;
-            loadCallbacks.forEach(cb => cb());
-            loadCallbacks.length = 0;
-        };
+    if (typeof window === 'undefined') return Promise.resolve();
+    if (window.google?.maps?.geometry) return Promise.resolve();
+    if (window.__iwtMapsLoading) return window.__iwtMapsLoading;
+    window.__iwtMapsLoading = new Promise((resolve, reject) => {
+        const cb = `__iwtMapsReady${Date.now()}`;
+        (window as any)[cb] = () => resolve();
         const script = document.createElement('script');
-        script.src = `https://maps.googleapis.com/maps/api/js?key=${apiKey}&callback=initGoogleMapsCallback&libraries=geometry,marker`;
+        script.src = `https://maps.googleapis.com/maps/api/js?key=${apiKey}&callback=${cb}&libraries=geometry,marker&loading=async`;
         script.async = true;
-        script.defer = true;
+        script.onerror = () => reject(new Error('Google Maps failed to load'));
         document.head.appendChild(script);
     });
+    return window.__iwtMapsLoading;
 }
 
-export default function RoadmapMap({ points }: Props) {
-    const mapContainer = useRef<HTMLDivElement>(null);
+const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+
+function pinSvg(stop: MapStop): string {
+    const color = stop.kind === 'stop' ? dayColor(stop.day) : stop.kind === 'extra' ? '#a78bfa' : '#ea580c';
+    const label = stop.kind === 'stop' ? String(stop.seq) : stop.kind === 'extra' ? '✦' : '🍴';
+    const size = stop.kind === 'stop' ? 30 : 24;
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size + 8}" viewBox="0 0 30 38">
+<path d="M15 37s12-12.6 12-22A12 12 0 0 0 3 15c0 9.4 12 22 12 22z" fill="${color}" stroke="white" stroke-width="2"/>
+<text x="15" y="19.5" text-anchor="middle" font-family="Arial,sans-serif" font-size="${label.length > 1 ? 10 : 12}" font-weight="700" fill="white">${label}</text>
+</svg>`;
+}
+
+export default function RoadmapMap({ stops, routes, selectedDay, onSelectDay, focusedKey, onFocus }: Props) {
+    const container = useRef<HTMLDivElement>(null);
     const mapRef = useRef<any>(null);
-    const markersRef = useRef<any[]>([]);
-    const polylinesRef = useRef<any[]>([]);
-    const infoWindowRef = useRef<any>(null);
-    
-    const [isLoaded, setIsLoaded] = useState(false);
-    const [activeDay, setActiveDay] = useState<number | null>(null);
-    const [isFullscreen, setIsFullscreen] = useState(false);
-    const [mapStyle, setMapStyle] = useState<'roadmap' | 'satellite' | 'terrain'>('roadmap');
+    const overlays = useRef<any[]>([]);
+    const markerByKey = useRef<Map<string, any>>(new Map());
+    const infoRef = useRef<any>(null);
+    const meRef = useRef<any>(null);
+    const [ready, setReady] = useState(false);
+    const [failed, setFailed] = useState(false);
+    const [fullscreen, setFullscreen] = useState(false);
+    const [mapType, setMapType] = useState<'roadmap' | 'satellite'>('roadmap');
+    const [showLegend, setShowLegend] = useState(false);
 
-    const uniqueDays = useMemo(() => {
-        return Array.from(new Set(points.filter(p => p.type === 'activity').map(p => p.day))).sort((a, b) => a - b);
-    }, [points]);
-    
-    const activityCount = useMemo(() => points.filter(p => p.type === 'activity').length, [points]);
+    const days = useMemo(() => Array.from(new Set(stops.filter((s) => s.kind === 'stop').map((s) => s.day))).sort((a, b) => a - b), [stops]);
 
-    // ── Initialize Google Map ──────────────────────────────────────────────────
-    const initMap = useCallback(async () => {
-        if (!mapContainer.current || !GOOGLE_MAPS_KEY) return;
-        await loadGoogleMaps(GOOGLE_MAPS_KEY);
-        
-        const google = window.google;
-        if (!google || !google.maps) return;
-
-        // Prevent multiple initializations
-        if (mapRef.current) return;
-
-        const center = points.length > 0
-            ? { lat: points[0].lat, lng: points[0].lng }
-            : { lat: 35.6762, lng: 139.6503 }; // Tokyo fallback
-
-        mapRef.current = new google.maps.Map(mapContainer.current, {
-            center,
-            zoom: 13,
-            mapId: 'DEMO_MAP_ID', // Required for AdvancedMarkerElement
-            mapTypeId: 'roadmap', // Initial style
-            disableDefaultUI: false,
-            zoomControl: true,
-            mapTypeControl: false,
-            streetViewControl: false,
-            fullscreenControl: false,
-            styles: [
-                { elementType: 'geometry', stylers: [{ color: '#f5f7fa' }] },
-                { elementType: 'labels.text.stroke', stylers: [{ color: '#f5f5f5' }] },
-                { elementType: 'labels.text.fill', stylers: [{ color: '#616161' }] },
-                { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#ffffff' }] },
-                { featureType: 'road', elementType: 'geometry.stroke', stylers: [{ color: '#e0e0e0' }] },
-                { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#c9e8ff' }] },
-                { featureType: 'poi', elementType: 'geometry', stylers: [{ color: '#eeeeee' }] },
-                { featureType: 'poi.park', elementType: 'geometry', stylers: [{ color: '#d4edda' }] },
-                { featureType: 'transit', elementType: 'labels.icon', stylers: [{ visibility: 'off' }] },
-            ],
-        });
-
-        infoWindowRef.current = new google.maps.InfoWindow();
-        setIsLoaded(true);
-    }, [points]);
-
-    // ── Render markers + route lines ──────────────────────────────────────────
-    const renderMarkers = useCallback(() => {
-        const google = window.google;
-        if (!mapRef.current || !google || !google.maps) return;
-
-        // Clear old markers and polylines
-        markersRef.current.forEach(m => {
-            if (typeof m.setMap === 'function') {
-                m.setMap(null);
-            } else {
-                m.map = null;
-            }
-        });
-        polylinesRef.current.forEach(p => p && p.setMap && p.setMap(null));
-        markersRef.current = [];
-        polylinesRef.current = [];
-
-        const visiblePoints = activeDay
-            ? points.filter(p => p.day === activeDay)
-            : points;
-
-        const bounds = new google.maps.LatLngBounds();
-        let activitySeq = 1;
-
-        // Group activities by day for route lines
-        const activitiesByDay: Record<number, typeof points> = {};
-        points.filter(p => p.type === 'activity').forEach(p => {
-            if (!activitiesByDay[p.day]) activitiesByDay[p.day] = [];
-            activitiesByDay[p.day].push(p);
-        });
-
-        // Draw day route polylines
-        const directionsService = new google.maps.DirectionsService();
-        const daysToRender = activeDay ? [activeDay] : uniqueDays;
-        
-        daysToRender.forEach((day, index) => {
-            const dayActivities = activitiesByDay[day] || [];
-            if (dayActivities.length < 2) return;
-
-            const origin = { lat: dayActivities[0].lat, lng: dayActivities[0].lng };
-            const destination = { lat: dayActivities[dayActivities.length - 1].lat, lng: dayActivities[dayActivities.length - 1].lng };
-            const waypoints = dayActivities.slice(1, -1).map(p => ({
-                location: { lat: p.lat, lng: p.lng },
-                stopover: true
-            }));
-
-            directionsService.route({
-                origin,
-                destination,
-                waypoints,
-                travelMode: google.maps.TravelMode.DRIVING
-            }, (response: any, status: string) => {
-                if (status === 'OK') {
-                    const directionsRenderer = new google.maps.DirectionsRenderer({
-                        map: mapRef.current,
-                        directions: response,
-                        suppressMarkers: true,
-                        preserveViewport: true,
-                        polylineOptions: {
-                            strokeColor: getDayColor(day),
-                            strokeOpacity: 0.9,
-                            strokeWeight: 5,
-                        }
-                    });
-                    polylinesRef.current.push(directionsRenderer);
-                } else {
-                    const path = dayActivities.map(p => ({ lat: p.lat, lng: p.lng }));
-                    const polyline = new google.maps.Polyline({
-                        path,
-                        geodesic: true,
-                        strokeColor: getDayColor(day),
-                        strokeOpacity: 0.9,
-                        strokeWeight: 5,
-                        map: mapRef.current,
-                    });
-                    polylinesRef.current.push(polyline);
-                }
-            });
-
-            // If "All" view, connect end of this day to start of next day with a dashed line
-            if (!activeDay && index < daysToRender.length - 1) {
-                const nextDay = daysToRender[index + 1];
-                const nextDayActivities = activitiesByDay[nextDay] || [];
-                if (nextDayActivities.length > 0) {
-                    const connectionPath = [
-                        { lat: dayActivities[dayActivities.length - 1].lat, lng: dayActivities[dayActivities.length - 1].lng },
-                        { lat: nextDayActivities[0].lat, lng: nextDayActivities[0].lng }
-                    ];
-                    const connectionLine = new google.maps.Polyline({
-                        path: connectionPath,
-                        geodesic: true,
-                        strokeColor: '#94a3b8', // Cool slate for transitions
-                        strokeOpacity: 0.6,
-                        strokeWeight: 2,
-                        icons: [{
-                            icon: { path: 'M 0,-1 0,1', strokeOpacity: 1, scale: 2 },
-                            offset: '0',
-                            repeat: '10px'
-                        }],
-                        map: mapRef.current,
-                    });
-                    polylinesRef.current.push(connectionLine);
-                }
-            }
-        });
-
-        // Place markers
-        visiblePoints.forEach((point) => {
-            const isActivity = point.type === 'activity';
-            const isRestaurant = point.type === 'restaurant';
-            const isExp = point.type === 'experience';
-            const dayColor = getDayColor(point.day);
-            const seqLabel = isActivity ? String(activitySeq++) : '';
-
-            const el = document.createElement('div');
-            el.innerHTML = markerSvg(seqLabel, dayColor, isRestaurant, isExp);
-            el.style.cssText = 'position:absolute;';
-
-            const marker = google.maps.marker?.AdvancedMarkerElement
-                ? new google.maps.marker.AdvancedMarkerElement({
-                    position: { lat: point.lat, lng: point.lng },
-                    map: mapRef.current,
-                    content: el,
-                    title: point.title,
-                })
-                : new google.maps.Marker({
-                    position: { lat: point.lat, lng: point.lng },
-                    map: mapRef.current,
-                    label: isActivity ? { text: seqLabel, color: 'white', fontWeight: 'bold', fontSize: '11px' } : undefined,
-                    icon: {
-                        path: google.maps.SymbolPath.CIRCLE,
-                        scale: isActivity ? 14 : 10,
-                        fillColor: isRestaurant ? '#f97316' : isExp ? '#a855f7' : dayColor,
-                        fillOpacity: 1,
-                        strokeColor: 'white',
-                        strokeWeight: 2.5,
-                    },
-                    title: point.title,
-                    zIndex: isActivity ? 10 : 5,
+    // Init once
+    useEffect(() => {
+        let cancelled = false;
+        if (!GOOGLE_MAPS_KEY || !container.current) return;
+        loadGoogleMaps(GOOGLE_MAPS_KEY)
+            .then(() => {
+                if (cancelled || !container.current || mapRef.current) return;
+                const g = window.google;
+                const first = stops[0];
+                mapRef.current = new g.maps.Map(container.current, {
+                    center: first ? { lat: first.lat, lng: first.lng } : { lat: 0, lng: 0 },
+                    zoom: 13,
+                    ...(MAP_ID ? { mapId: MAP_ID } : {}),
+                    mapTypeControl: false,
+                    streetViewControl: false,
+                    fullscreenControl: false,
+                    clickableIcons: false,
+                    gestureHandling: 'greedy',
                 });
-
-            const infoContent = `
-                <div style="
-                    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-                    padding: 6px 2px; max-width: 240px;
-                ">
-                    <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;">
-                        <span style="
-                            background:${isRestaurant ? '#f97316' : isExp ? '#a855f7' : dayColor};
-                            color:white; font-size:9px; font-weight:700;
-                            padding:2px 8px; border-radius:20px; text-transform:uppercase; letter-spacing:0.5px;
-                        ">Day ${point.day}${isActivity ? ' · Stop ' + (activitySeq - 1) : isRestaurant ? ' · Dining' : ' · Experience'}</span>
-                        ${point.time ? `<span style="font-size:10px;color:#9ca3af;">${point.time}</span>` : ''}
-                    </div>
-                    <h3 style="margin:0 0 6px;font-size:14px;font-weight:700;color:#111827;line-height:1.3;">${point.title}</h3>
-                    <p style="margin:0 0 12px;font-size:12px;color:#6b7280;line-height:1.5;
-                        display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;">
-                        ${point.description}
-                    </p>
-                    <a href="${point.url || `https://www.google.com/maps/dir/?api=1&destination=${point.lat},${point.lng}`}"
-                       target="_blank" rel="noreferrer"
-                       style="
-                           display:flex;align-items:center;justify-content:center;gap:6px;
-                           padding:8px 12px; border-radius:8px; text-decoration:none;
-                           background:${isRestaurant ? '#fff7ed' : isExp ? '#faf5ff' : '#eff6ff'};
-                           color:${isRestaurant ? '#ea580c' : isExp ? '#7c3aed' : '#2563eb'};
-                           font-size:12px;font-weight:600;border:1px solid ${isRestaurant ? '#fed7aa' : isExp ? '#e9d5ff' : '#bfdbfe'};
-                       ">
-                        🗺️ Navigate in Google Maps
-                    </a>
-                </div>`;
-
-            const addClickListener = (target: any) => {
-                google.maps.event.addListener(target, 'click', () => {
-                    infoWindowRef.current.setContent(infoContent);
-                    infoWindowRef.current.open(mapRef.current, marker);
-                });
-            };
-
-            addClickListener(marker);
-            markersRef.current.push(marker);
-            bounds.extend({ lat: point.lat, lng: point.lng });
-        });
-
-        if (!bounds.isEmpty()) {
-            mapRef.current.fitBounds(bounds, { top: 60, right: 60, bottom: 60, left: 60 });
-            // Don't over-zoom for single point
-            const listener = google.maps.event.addListenerOnce(mapRef.current, 'bounds_changed', () => {
-                if (mapRef.current.getZoom() > 16) mapRef.current.setZoom(16);
-            });
-        }
-    }, [points, activeDay, uniqueDays]);
-
-    // ── Effects ────────────────────────────────────────────────────────────────
-    useEffect(() => {
-        initMap();
-    }, [initMap]);
-
-    useEffect(() => {
-        if (isLoaded) renderMarkers();
-    }, [isLoaded, renderMarkers]);
-
-    // Map style switch
-    useEffect(() => {
-        if (mapRef.current) mapRef.current.setMapTypeId(mapStyle);
-    }, [mapStyle]);
-
-    // Clean up on unmount
-    useEffect(() => {
+                infoRef.current = new g.maps.InfoWindow();
+                setReady(true);
+            })
+            .catch(() => setFailed(true));
         return () => {
-            markersRef.current.forEach(m => {
-                if (m && typeof m.setMap === 'function') {
-                    m.setMap(null);
-                } else if (m) {
-                    m.map = null;
-                }
-            });
-            polylinesRef.current.forEach(p => p && p.setMap && p.setMap(null));
+            cancelled = true;
         };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    if (!GOOGLE_MAPS_KEY) {
+    // Draw (synchronously: nothing async can paint an old day's route after a switch)
+    useEffect(() => {
+        if (!ready) return;
+        const g = window.google;
+        const map = mapRef.current;
+        overlays.current.forEach((o) => (o.setMap ? o.setMap(null) : (o.map = null)));
+        overlays.current = [];
+        markerByKey.current.clear();
+
+        const visibleDays = selectedDay ? [selectedDay] : days;
+        const bounds = new g.maps.LatLngBounds();
+
+        for (const r of routes.filter((x) => visibleDays.includes(x.day))) {
+            const color = dayColor(r.day);
+            for (const leg of r.legs) {
+                const decoded = leg.path ? g.maps.geometry.encoding.decodePath(leg.path) : null;
+                const line = new g.maps.Polyline({
+                    path: decoded && decoded.length > 1 ? decoded : [leg.from, leg.to],
+                    strokeColor: color,
+                    strokeOpacity: decoded ? 0.9 : 0,
+                    strokeWeight: selectedDay ? 5 : 4,
+                    icons: decoded
+                        ? []
+                        : [{ icon: { path: 'M 0,-1 0,1', strokeOpacity: 0.8, scale: 3, strokeColor: color }, offset: '0', repeat: '12px' }],
+                    map,
+                    zIndex: 1,
+                });
+                overlays.current.push(line);
+                (decoded || [leg.from, leg.to]).forEach((p: any) => bounds.extend(p));
+            }
+        }
+
+        for (const stop of stops.filter((s) => visibleDays.includes(s.day))) {
+            const icon = { url: `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(pinSvg(stop))}`, anchor: new g.maps.Point(15, 37) };
+            const marker = new g.maps.Marker({ position: { lat: stop.lat, lng: stop.lng }, map, icon, title: stop.title, zIndex: stop.kind === 'stop' ? 10 : 5 });
+            marker.addListener('click', () => {
+                openInfo(stop, marker);
+                onFocus?.(stop.key);
+            });
+            overlays.current.push(marker);
+            markerByKey.current.set(stop.key, marker);
+            bounds.extend({ lat: stop.lat, lng: stop.lng });
+        }
+
+        if (!bounds.isEmpty()) {
+            map.fitBounds(bounds, 48);
+            g.maps.event.addListenerOnce(map, 'idle', () => map.getZoom() > 17 && map.setZoom(17));
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [ready, stops, routes, selectedDay, days]);
+
+    function openInfo(stop: MapStop, marker: any) {
+        const label =
+            stop.kind === 'stop' ? `Day ${stop.day} · Stop ${stop.seq}` : stop.kind === 'extra' ? `Day ${stop.day} · Nearby extra` : `Day ${stop.day} · ${stop.kind === 'lunch' ? 'Lunch' : 'Dinner'}`;
+        const html = `<div style="font-family:system-ui,sans-serif;max-width:240px;padding:2px">
+<div style="font-size:11px;color:#6b7280;margin-bottom:4px">${escapeHtml(label)}${stop.time ? ` · ${escapeHtml(stop.time)}` : ''}</div>
+<div style="font-size:14px;font-weight:700;color:#111827;margin-bottom:4px">${escapeHtml(stop.title)}</div>
+${stop.subtitle ? `<div style="font-size:12px;color:#4b5563;margin-bottom:6px">${escapeHtml(stop.subtitle)}</div>` : ''}
+${stop.rating ? `<div style="font-size:12px;color:#b45309;margin-bottom:6px">★ ${stop.rating.toFixed(1)}${stop.verified ? ' · <span style="color:#047857">Verified on Google Maps</span>' : ''}</div>` : ''}
+<div style="display:flex;gap:6px">
+<a href="${escapeHtml(stop.url)}" target="_blank" rel="noreferrer" style="flex:1;text-align:center;padding:7px 8px;border-radius:8px;background:#eff6ff;color:#1d4ed8;font-size:12px;font-weight:600;text-decoration:none">Open in Maps</a>
+${stop.directionsUrl ? `<a href="${escapeHtml(stop.directionsUrl)}" target="_blank" rel="noreferrer" style="flex:1;text-align:center;padding:7px 8px;border-radius:8px;background:#f3f4f6;color:#111827;font-size:12px;font-weight:600;text-decoration:none">Directions</a>` : ''}
+</div></div>`;
+        infoRef.current.setContent(html);
+        infoRef.current.open({ map: mapRef.current, anchor: marker });
+    }
+
+    // Focus from the list
+    useEffect(() => {
+        if (!ready || !focusedKey) return;
+        const stop = stops.find((s) => s.key === focusedKey);
+        const marker = markerByKey.current.get(focusedKey);
+        if (!stop) return;
+        mapRef.current.panTo({ lat: stop.lat, lng: stop.lng });
+        if (mapRef.current.getZoom() < 15) mapRef.current.setZoom(15);
+        if (marker) openInfo(stop, marker);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [ready, focusedKey]);
+
+    useEffect(() => {
+        if (ready) mapRef.current.setMapTypeId(mapType);
+    }, [ready, mapType]);
+
+    // Keep the page from scrolling behind the full-screen map.
+    useEffect(() => {
+        if (!fullscreen) return;
+        const prev = document.body.style.overflow;
+        document.body.style.overflow = 'hidden';
+        return () => {
+            document.body.style.overflow = prev;
+        };
+    }, [fullscreen]);
+
+    useEffect(() => {
+        if (ready) window.google.maps.event.trigger(mapRef.current, 'resize');
+    }, [ready, fullscreen]);
+
+    const locateMe = () => {
+        if (!navigator.geolocation || !ready) return;
+        navigator.geolocation.getCurrentPosition(
+            (pos) => {
+                const g = window.google;
+                const here = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+                if (meRef.current) meRef.current.setMap(null);
+                meRef.current = new g.maps.Marker({
+                    position: here,
+                    map: mapRef.current,
+                    title: 'You are here',
+                    icon: { path: g.maps.SymbolPath.CIRCLE, scale: 8, fillColor: '#2563eb', fillOpacity: 1, strokeColor: 'white', strokeWeight: 3 },
+                    zIndex: 20,
+                });
+                mapRef.current.panTo(here);
+            },
+            () => undefined,
+            { enableHighAccuracy: true, timeout: 10000 },
+        );
+    };
+
+    if (!GOOGLE_MAPS_KEY || failed) {
         return (
-            <div className="w-full h-96 flex flex-col items-center justify-center bg-muted/30 rounded-2xl border border-dashed border-border/60 gap-3">
-                <MapPin className="w-8 h-8 text-muted-foreground/50" />
-                <p className="text-muted-foreground text-sm font-medium">Map not configured</p>
-                <p className="text-muted-foreground/60 text-xs">Add NEXT_PUBLIC_GOOGLE_MAPS_EMBED_KEY to .env.local</p>
+            <div className="w-full h-72 flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/15 gap-2 text-center px-4">
+                <MapPin className="w-7 h-7 text-slate-500" />
+                <p className="text-sm text-slate-300">{failed ? 'The map could not load.' : 'Map not configured'}</p>
+                <p className="text-xs text-slate-500">Use the "Open in Google Maps" links below for each day.</p>
+            </div>
+        );
+    }
+    if (!stops.length) {
+        return (
+            <div className="w-full h-72 flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/15 gap-2">
+                <Route className="w-7 h-7 text-slate-500" />
+                <p className="text-sm text-slate-300">No mapped stops for this trip yet</p>
             </div>
         );
     }
 
-    if (!points || points.length === 0) {
-        return (
-            <div className="w-full h-96 flex flex-col items-center justify-center bg-muted/30 rounded-2xl border border-dashed border-border/60 gap-3">
-                <Route className="w-8 h-8 text-muted-foreground/50" />
-                <p className="text-muted-foreground text-sm font-medium">No location data for this itinerary</p>
-                <p className="text-muted-foreground/60 text-xs">Generate a new plan to see the roadmap</p>
-            </div>
-        );
-    }
+    const chip = (active: boolean) =>
+        `shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold border transition-all ${active ? 'text-white border-transparent' : 'bg-white/[0.04] text-slate-300 border-white/10 hover:border-white/25'}`;
 
     return (
-        <div className={`flex flex-col gap-0 ${isFullscreen ? 'fixed inset-0 z-50 bg-background' : 'rounded-2xl overflow-hidden border border-border/40 shadow-lg'}`}>
-            {/* ── Top Control Bar ── */}
-            <div className="flex items-center justify-between px-4 py-2.5 bg-background/95 backdrop-blur-sm border-b border-border/30 gap-3 flex-wrap">
-                {/* Stats */}
-                <div className="flex items-center gap-4 text-xs text-muted-foreground">
-                    <span className="flex items-center gap-1.5 font-semibold text-foreground">
-                        <Navigation className="w-3.5 h-3.5 text-primary" />
-                        Trip Roadmap
-                    </span>
-                    <span>{activityCount} stops</span>
-                    <span>{uniqueDays.length} days</span>
-                </div>
-
-                {/* Day Filter Chips */}
-                <div className="flex items-center gap-1.5 flex-wrap">
-                    <button
-                        onClick={() => setActiveDay(null)}
-                        className={`px-2.5 py-1 rounded-full text-xs font-semibold transition-all ${
-                            activeDay === null
-                                ? 'bg-primary text-primary-foreground shadow-sm'
-                                : 'bg-muted text-muted-foreground hover:bg-muted/80'
-                        }`}
-                    >
-                        All
+        <div className={fullscreen ? 'fixed inset-0 z-50 flex flex-col bg-[#0b0c0f]' : 'flex flex-col rounded-2xl overflow-hidden border border-white/10'}>
+            <div className="flex items-center gap-2 px-3 py-2 bg-[#0f1115] border-b border-white/10">
+                <Navigation className="w-4 h-4 text-sky-300 shrink-0" />
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar flex-1" role="tablist" aria-label="Choose a day">
+                    <button type="button" role="tab" aria-selected={selectedDay === null} onClick={() => onSelectDay(null)} className={chip(selectedDay === null)} style={selectedDay === null ? { background: '#334155' } : {}}>
+                        All days
                     </button>
-                    {uniqueDays.map(day => (
+                    {days.map((d) => (
                         <button
-                            key={day}
-                            onClick={() => setActiveDay(activeDay === day ? null : day)}
-                            className={`px-2.5 py-1 rounded-full text-xs font-semibold transition-all border ${
-                                activeDay === day
-                                    ? 'text-white shadow-sm border-transparent'
-                                    : 'bg-background text-muted-foreground border-border/40 hover:border-border'
-                            }`}
-                            style={activeDay === day ? { background: getDayColor(day), borderColor: getDayColor(day) } : {}}
+                            key={d}
+                            type="button"
+                            role="tab"
+                            aria-selected={selectedDay === d}
+                            onClick={() => onSelectDay(selectedDay === d ? null : d)}
+                            className={chip(selectedDay === d)}
+                            style={selectedDay === d ? { background: dayColor(d) } : {}}
                         >
-                            Day {day}
+                            Day {d}
                         </button>
                     ))}
                 </div>
-
-                {/* Right controls */}
-                <div className="flex items-center gap-1.5">
-                    {/* Map style toggle */}
-                    <div className="flex items-center bg-muted rounded-lg p-0.5 gap-0.5">
-                        {(['roadmap', 'satellite', 'terrain'] as const).map(style => (
-                            <button
-                                key={style}
-                                onClick={() => setMapStyle(style)}
-                                className={`px-2 py-1 rounded-md text-xs font-medium capitalize transition-all ${
-                                    mapStyle === style
-                                        ? 'bg-background text-foreground shadow-sm'
-                                        : 'text-muted-foreground hover:text-foreground'
-                                }`}
-                            >
-                                {style === 'roadmap' ? 'Map' : style === 'satellite' ? 'Sat' : 'Terrain'}
-                            </button>
-                        ))}
-                    </div>
-                    <button
-                        onClick={() => setIsFullscreen(f => !f)}
-                        className="p-1.5 rounded-lg bg-muted hover:bg-muted/80 text-muted-foreground hover:text-foreground transition-all"
-                        title="Toggle fullscreen"
-                    >
-                        <Maximize2 className="w-3.5 h-3.5" />
-                    </button>
-                </div>
+                <button type="button" onClick={() => setMapType((t) => (t === 'roadmap' ? 'satellite' : 'roadmap'))} className="shrink-0 p-2 rounded-lg bg-white/[0.06] text-slate-200 hover:bg-white/[0.12]" title="Map / satellite" aria-label="Switch map or satellite view">
+                    <Layers className="w-4 h-4" />
+                </button>
+                <button type="button" onClick={locateMe} className="shrink-0 p-2 rounded-lg bg-white/[0.06] text-slate-200 hover:bg-white/[0.12]" title="Show my location" aria-label="Show my location">
+                    <LocateFixed className="w-4 h-4" />
+                </button>
+                <button type="button" onClick={() => setFullscreen((f) => !f)} className="shrink-0 p-2 rounded-lg bg-white/[0.06] text-slate-200 hover:bg-white/[0.12]" title={fullscreen ? 'Exit full screen' : 'Full screen'} aria-label={fullscreen ? 'Exit full screen' : 'Full screen'}>
+                    {fullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                </button>
             </div>
 
-            {/* ── Map Canvas ── */}
-            <div className={`relative ${isFullscreen ? 'flex-1' : 'h-[520px]'}`}>
-                <div ref={mapContainer} className="absolute inset-0" />
-
-                {/* Loading overlay */}
-                {!isLoaded && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center bg-muted/40 backdrop-blur-sm gap-3 z-10">
-                        <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
-                        <p className="text-sm text-muted-foreground font-medium">Loading map...</p>
+            <div className={`relative ${fullscreen ? 'flex-1' : 'h-[62vh] min-h-[360px] max-h-[560px]'}`}>
+                <div ref={container} className="absolute inset-0" />
+                {!ready && (
+                    <div className="absolute inset-0 flex items-center justify-center bg-[#0b0c0f]/70">
+                        <div className="w-7 h-7 border-2 border-sky-400 border-t-transparent rounded-full animate-spin" />
                     </div>
                 )}
-
-                {/* Day color legend overlay */}
-                {isLoaded && (
-                    <div className="absolute bottom-4 left-4 bg-white/90 dark:bg-zinc-900/90 backdrop-blur-md rounded-xl border border-border/40 p-3 shadow-lg max-h-52 overflow-y-auto">
-                        <p className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground mb-2 flex items-center gap-1.5">
-                            <Layers className="w-3 h-3" /> Route Legend
-                        </p>
-                        <div className="space-y-1.5">
-                            {uniqueDays.map(day => {
-                                const count = points.filter(p => p.type === 'activity' && p.day === day).length;
-                                return (
-                                    <button
-                                        key={day}
-                                        onClick={() => setActiveDay(activeDay === day ? null : day)}
-                                        className={`flex items-center gap-2 w-full text-left px-2 py-1 rounded-lg transition-all ${
-                                            activeDay === day ? 'bg-muted' : 'hover:bg-muted/50'
-                                        }`}
-                                    >
-                                        <span className="w-3 h-3 rounded-full flex-shrink-0" style={{ background: getDayColor(day) }} />
-                                        <span className="text-xs font-medium text-foreground">Day {day}</span>
-                                        <span className="text-[10px] text-muted-foreground ml-auto">{count} stops</span>
-                                    </button>
-                                );
-                            })}
-                        </div>
-                        <div className="mt-2 pt-2 border-t border-border/30 space-y-1">
-                            <div className="flex items-center gap-2">
-                                <span className="w-3 h-3 rounded-full bg-[#f97316]" />
-                                <span className="text-[10px] text-muted-foreground">Restaurants</span>
+                {ready && (
+                    <div className="absolute bottom-3 left-3">
+                        <button type="button" onClick={() => setShowLegend((v) => !v)} className="px-2.5 py-1.5 rounded-lg bg-white/95 text-[11px] font-semibold text-slate-800 shadow" aria-expanded={showLegend}>
+                            Legend
+                        </button>
+                        {showLegend && (
+                            <div className="mt-2 p-3 rounded-xl bg-white/95 shadow text-[11px] text-slate-700 space-y-1.5 max-h-56 overflow-y-auto">
+                                {days.map((d) => (
+                                    <div key={d} className="flex items-center gap-2">
+                                        <span className="w-3 h-3 rounded-full" style={{ background: dayColor(d) }} /> Day {d}
+                                    </div>
+                                ))}
+                                <div className="flex items-center gap-2"><span className="w-3 h-3 rounded-full bg-[#ea580c]" /> Lunch / dinner</div>
+                                <div className="flex items-center gap-2"><span className="w-3 h-3 rounded-full bg-[#a78bfa]" /> Nearby extras</div>
+                                <div className="flex items-center gap-2"><span className="w-5 border-t-2 border-dashed border-slate-500" /> Approximate (no route found)</div>
                             </div>
-                            <div className="flex items-center gap-2">
-                                <span className="w-3 h-3 rounded-full bg-[#a855f7]" />
-                                <span className="text-[10px] text-muted-foreground">Experiences</span>
-                            </div>
-                        </div>
+                        )}
                     </div>
                 )}
             </div>
         </div>
     );
 }
-

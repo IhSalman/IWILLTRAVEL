@@ -1,7 +1,9 @@
 /**
  * Agent Itinerary API Route
  *
- * Standardized 8-agent pipeline orchestration (Agent 1 - Agent 8):
+ * Agent 0 (destination resolver) runs here first: an ambiguous name returns
+ * 409 with candidates so the traveller picks the exact place. Then the
+ * standardized pipeline (Agent 1 - Agent 8) runs inside that place's boundary:
  *
  *   Agent 1  -> Discovery (Deterministic Grounding - Google Places)
  *   Agent 2  -> Planning (LLM Strategy - Skeleton Generation)
@@ -16,55 +18,74 @@
  */
 
 import { NextResponse } from 'next/server';
-import { z } from 'zod';
 import crypto from 'node:crypto';
-import { getCache, setCache } from '@/utils/cache';
+import { getFreshCache, setCache } from '@/utils/cache';
 import { deductUsage, deductCredits } from '@/utils/usage';
-import { getActiveModel, logAiUsage } from '@/utils/ai-config';
+import { trackEvent } from '@/lib/analytics/track-event';
 import { requirePlan } from '@/utils/require-plan';
 import type { AgentLog, StreamEvent } from './types';
 import { executeItineraryPipeline } from '@/lib/agents/pipeline';
+import { AgentRequestSchema } from './request-schema';
+import { resolveTripDestination } from '@/lib/geo/destination-api';
+import { allowIp } from '@/lib/geo/rate-limit';
+import { ITINERARY_CACHE_TTL_MS } from '@/lib/geo/verification-config';
 
-// --- Input Validation Schema ---------------------------------------------------
+// Input validation lives in ./request-schema (shared with background jobs).
 
-const AgentRequestSchema = z.object({
-    destination: z.string().min(2),
-    days: z.number().int().min(1).max(30),
-    startDate: z.string().optional(),
-    endDate: z.string().optional(),
-    budget: z.enum(['budget', 'moderate', 'luxury', 'custom']),
-    travelStyle: z.enum(['relaxed', 'balanced', 'adventure', 'cultural']),
-    travelerType: z.enum(['single', 'couple', 'family', 'friends']),
-    interests: z.array(z.string()).default([]),
-    transport: z.enum(['public', 'rental', 'walking']),
-    originCity: z.string().optional(),
-    includeFlights: z.boolean().optional().default(false),
-    includeHotels: z.boolean().optional().default(false),
-    customBudget: z.number().optional(),
-    currency: z.string().optional().default('USD'),
-});
+// The 8-agent pipeline usually takes 30–70 s; allow headroom (Vercel max on Hobby is 300 s).
+export const maxDuration = 300;
 
 // --- POST Handler --------------------------------------------------------------
 
 export async function POST(req: Request) {
+    // Validate before checking quota so a bad request never uses up a guest's daily trip.
+    const body = await req.json().catch(() => null);
+    const preParsed = AgentRequestSchema.safeParse(body);
+    if (!preParsed.success) {
+        return NextResponse.json({ error: 'Invalid request', details: preParsed.error.flatten() }, { status: 400 });
+    }
+
+    // Agent 0 runs before the quota check, so a "Did you mean…?" answer never costs a trip.
+    if (!allowIp(req.headers, 'itinerary-resolve', 20)) {
+        return NextResponse.json({ error: 'Too many requests. Please wait a minute.' }, { status: 429 });
+    }
+    const outcome = await resolveTripDestination({
+        destination: preParsed.data.destination,
+        destinationPlaceId: preParsed.data.destinationPlaceId,
+        interactive: true,
+    });
+    if (outcome.status === 'ambiguous') {
+        return NextResponse.json(
+            { needsDestinationChoice: true, query: outcome.query, candidates: outcome.candidates },
+            { status: 409 }
+        );
+    }
+    if (outcome.status === 'not_found') {
+        return NextResponse.json(
+            { error: `We couldn't find "${preParsed.data.destination}". Please pick a destination from the suggestions.` },
+            { status: 422 }
+        );
+    }
+    const destination = outcome.destination;
+
     const planResult = await requirePlan('itinerary', { allowGuest: true });
     if ('error' in planResult) return planResult.error;
     const { user, useCredits } = planResult;
 
     try {
-        const body = await req.json();
-        const parsed = AgentRequestSchema.safeParse(body);
-        if (!parsed.success) {
-            return NextResponse.json({ error: 'Invalid request', details: parsed.error.flatten() }, { status: 400 });
-        }
-        const input = parsed.data;
+        const input = { ...preParsed.data, resolvedDestination: destination };
 
-        // Cache lookup
-        const hash = crypto.createHash('sha256').update(JSON.stringify(input)).digest('hex');
-        const cacheKey = `agent_itinerary_${hash}`;
-        const cached = await getCache(cacheKey);
+        // Cache lookup: keyed by the resolved place, not the typed text, and rebuilt weekly
+        // because opening hours and closures change.
+        const { resolvedDestination: _r, destination: _d, destinationPlaceId: _p, ...rest } = input;
+        const hash = crypto.createHash('sha256').update(JSON.stringify({ ...rest, placeId: destination.placeId })).digest('hex');
+        const cacheKey = `agent_itinerary_v2_${hash}`;
+        const cached: any = await getFreshCache(cacheKey, ITINERARY_CACHE_TTL_MS);
         if (cached) {
-            return new Response(`event: result\ndata: ${JSON.stringify({ itinerary: cached, agents: [], fromCache: true })}\n\n`, {
+            const payload = cached?.itinerary
+                ? { ...cached, fromCache: true }
+                : { itinerary: cached, flights: [], hotels: [], flightAnalysis: null, agents: [], fromCache: true };
+            return new Response(`event: result\ndata: ${JSON.stringify(payload)}\n\n`, {
                 headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' }
             });
         }
@@ -72,52 +93,55 @@ export async function POST(req: Request) {
         const encoder = new TextEncoder();
         const stream = new ReadableStream({
             async start(controller) {
-                const agentLogs: AgentLog[] = [];
-                const pipelineStart = Date.now();
-
-                const streamLog = (agent: string, startMs: number, status: AgentLog['status'], details?: string) => {
-                    const log: AgentLog = { agent, durationMs: Date.now() - startMs, status, details, timestamp: new Date().toISOString() };
-                    agentLogs.push(log);
-                    controller.enqueue(encoder.encode(`event: log\ndata: ${JSON.stringify(log)}\n\n`));
-                };
-
                 try {
-                    const result = await executeItineraryPipeline(input, (log) => {
-                        controller.enqueue(encoder.encode(`event: log\ndata: ${JSON.stringify(log)}\n\n`));
-                    }, { userId: user?.id ?? null });
+                    const result = await executeItineraryPipeline(
+                        input,
+                        (log) => {
+                            controller.enqueue(encoder.encode(`event: log\ndata: ${JSON.stringify(log)}\n\n`));
+                        },
+                        {
+                            userId: user?.id ?? null,
+                            onSkeleton: (skeletonPlan) => {
+                                controller.enqueue(
+                                    encoder.encode(`event: skeleton\ndata: ${JSON.stringify({ plan: skeletonPlan.plan })}\n\n`)
+                                );
+                            },
+                        }
+                    );
 
                     const { itinerary, research, flightAnalysis, agentLogs, totalMs } = result;
 
-                    const resultData = { 
-                        itinerary, 
-                        flights: research.flights, 
-                        hotels: research.hotels, 
-                        flightAnalysis, 
-                        agents: agentLogs, 
-                        totalMs, 
-                        fromCache: false 
+                    const resultData = {
+                        itinerary,
+                        destination: { placeId: destination.placeId, label: destination.label, kind: destination.kind },
+                        flights: research.flights,
+                        hotels: research.hotels,
+                        flightAnalysis,
+                        agents: agentLogs,
+                        totalMs,
+                        fromCache: false,
                     };
                     
                     controller.enqueue(encoder.encode(`event: result\ndata: ${JSON.stringify(resultData)}\n\n`));
 
-                    // Async cleanup
-                    (async () => {
-                        if (user) useCredits ? await deductCredits(user.id, 1) : await deductUsage(user.id, 'itinerary', 1);
-                        await setCache(cacheKey, itinerary);
-                        const activeModelName = await getActiveModel();
-                        const totalInputTokens = (result.itinerary._tokens?.inputTokens || 0); // Simplified for now
-                        const totalOutputTokens = (result.itinerary._tokens?.outputTokens || 0);
-                        
-                        await logAiUsage({
-                            userId: user ? user.id : 'guest',
-                            featureType: 'agent_itinerary',
-                            inputTokens: totalInputTokens,
-                            outputTokens: totalOutputTokens,
-                            totalTokens: totalInputTokens + totalOutputTokens,
-                            model: activeModelName,
-                            requestData: { destination: input.destination, days: input.days },
-                        }).catch(() => {});
-                    })();
+                    // Charge usage BEFORE closing the stream. Work scheduled after the response
+                    // ends can be frozen by the serverless runtime, which let trips go uncounted.
+                    if (user) {
+                        try {
+                            if (useCredits) await deductCredits(user.id, 1);
+                            else await deductUsage(user.id, 'itinerary', 1);
+                        } catch (usageErr) {
+                            console.error('[Agent Itinerary] Usage deduction failed:', usageErr);
+                        }
+                    }
+                    await setCache(cacheKey, resultData).catch(() => {});
+
+                    // Token usage is logged per LLM call inside the pipeline (ai_usage_logs).
+                    await trackEvent(
+                        'itinerary_generated',
+                        { destination: destination.label, days: input.days, source: 'web', guest: !user },
+                        { userId: user?.id, headers: req.headers },
+                    );
 
                     controller.close();
                 } catch (error: any) {

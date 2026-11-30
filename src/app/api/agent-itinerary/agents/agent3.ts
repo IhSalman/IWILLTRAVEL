@@ -1,13 +1,25 @@
 /**
  * Agent 3: Research Agent
- * Fetches real flights, hotels, and place details via tiered API fallbacks.
- * Merged logic for comprehensive market research.
+ * Real flights (Aviasales recent prices + optional Duffel live fares) and real hotels
+ * (LiteAPI live rates) via src/lib/travel-search, with labelled estimates only when
+ * no provider returns anything. Also live weather, currency rates, and verified
+ * Google Places metadata + Air Quality (Thesis Section 3.4.3 & 4.6).
  */
 
-import { googlePlaceDetails, resolveIATACode, amadeus, executeTool } from '../tools';
+import {
+    googlePlaceDetails,
+    openWeatherForecast,
+    getCurrencyRates,
+    googleGeocode,
+} from '../tools';
 import type { AgentInput, PlanResult, ResearchResult, Flight, Hotel, PlaceDetail } from '../types';
+import { searchFlights, resolveAirport } from '@/lib/travel-search/flights';
+import { searchHotels } from '@/lib/travel-search/hotels';
+import { flightOptionToLegacy, hotelOptionToLegacy } from '@/lib/travel-search/legacy';
+import { aviasalesSearchUrl, bookingSearchUrl, agodaSearchUrl } from '@/lib/travel-search/affiliate';
+import { goLink } from '@/lib/travel-search/go-link';
 
-// ─── Pricing helpers ─────────────────────────────────────────────────────────
+// ─── Estimates (only when no provider returns real results) ─────────────────
 
 function estimateFlightPrices(budget: string): [number, number, number] {
     const bands: Record<string, [number, number, number]> = {
@@ -17,23 +29,21 @@ function estimateFlightPrices(budget: string): [number, number, number] {
         custom: [200, 380, 580],
     };
     const [cheap, mid, prem] = bands[budget] || bands.moderate;
-    const vary = (base: number) => Math.round((base + (Math.random() * base * 0.25 - base * 0.1)) / 5) * 5;
-    return [vary(cheap), vary(mid), vary(prem)];
+    return [cheap, mid, prem];
 }
 
 function estimateHotelPrices(budget: string): [number, number, number] {
     const perNight: Record<string, [number, number, number]> = {
-        budget: [25, 55, 90],
-        moderate: [80, 140, 220],
-        luxury: [200, 380, 650],
-        custom: [80, 140, 220],
+        budget: [35, 65, 95],
+        moderate: [90, 145, 220],
+        luxury: [220, 390, 650],
+        custom: [90, 145, 220],
     };
     const [cheap, mid, prem] = perNight[budget] || perNight.moderate;
-    const vary = (base: number) => Math.round((base + (Math.random() * base * 0.2 - base * 0.05)) / 5) * 5;
-    return [vary(cheap), vary(mid), vary(prem)];
+    return [cheap, mid, prem];
 }
 
-function buildFlightLinks(origin: string, destination: string, dep: string, ret?: string) {
+export function buildFlightLinks(origin: string, destination: string, dep: string, ret?: string) {
     const depShort = dep.replace(/-/g, '');
     return {
         googleFlights: `https://www.google.com/travel/flights?q=Flights+from+${encodeURIComponent(origin)}+to+${encodeURIComponent(destination)}+on+${dep}`,
@@ -42,97 +52,250 @@ function buildFlightLinks(origin: string, destination: string, dep: string, ret?
     };
 }
 
-function buildHotelLinks(destination: string, checkIn: string, checkOut: string) {
+export function buildHotelLinks(destination: string, checkIn: string, checkOut: string) {
+    const stay = { query: destination, checkIn, checkOut, adults: 2 };
     return {
-        bookingCom: `https://www.booking.com/searchresults.html?ss=${encodeURIComponent(destination)}&checkin=${checkIn}&checkout=${checkOut}&group_adults=1`,
-        agoda: `https://www.agoda.com/search?city=${encodeURIComponent(destination)}&checkIn=${checkIn}&checkOut=${checkOut}`,
+        bookingCom: goLink(bookingSearchUrl(stay), 'trip-hotels'),
+        agoda: goLink(agodaSearchUrl(stay), 'trip-hotels'),
         hotelscom: `https://www.hotels.com/search.do?q-destination=${encodeURIComponent(destination)}&q-check-in=${checkIn}&q-check-out=${checkOut}`,
         tripadvisor: `https://www.tripadvisor.com/Search?searchAll=true&q=${encodeURIComponent(destination)}+hotels`,
     };
 }
 
-function generateSmartFlights(params: { origin: string; destination: string; departureDate: string; returnDate?: string; budget: string }): Flight[] {
+/** Affiliate Aviasales search for the route when both ends resolve to airports, else Google Flights. */
+function flightSearchLink(origin: string, destination: string, dep: string, ret?: string): string {
+    const o = resolveAirport(origin);
+    const d = resolveAirport(destination);
+    if (o && d) {
+        return goLink(aviasalesSearchUrl({ origin: o.code, destination: d.code, departDate: dep, returnDate: ret || null, adults: 1 }), 'trip-flights');
+    }
+    return buildFlightLinks(origin, destination, dep, ret).googleFlights;
+}
+
+export function generateSmartFlights(params: {
+    origin: string;
+    destination: string;
+    departureDate: string;
+    returnDate?: string;
+    budget: string;
+}): Flight[] {
     const { origin, destination, departureDate, returnDate, budget } = params;
     const [bp, vp, pp] = estimateFlightPrices(budget);
     const links = buildFlightLinks(origin, destination, departureDate, returnDate);
-    const budgetAirlines = ['Ryanair', 'EasyJet', 'Wizz Air', 'Spirit Airlines', 'IndiGo', 'AirAsia', 'Southwest', 'JetBlue'];
-    const valueAirlines = ['Turkish Airlines', 'Emirates', 'Qatar Airways', 'Air France', 'KLM', 'Lufthansa', 'Delta', 'American Airlines', 'British Airways'];
-    const premAirlines = ['Emirates Business', 'Qatar Airways Business', 'Lufthansa Business', 'Singapore Airlines', 'Delta One', 'Polaris'];
-    const pick = (arr: string[]) => arr[Math.floor(Math.random() * arr.length)];
+    const bookingUrl = flightSearchLink(origin, destination, departureDate, returnDate);
+    const base = { from: origin, to: destination, date: departureDate, source: 'Market Estimate', isEstimate: true, bookingUrl, comparisonLinks: links };
     return [
-        { from: origin, to: destination, price: bp, date: departureDate, airline: pick(budgetAirlines), duration: '~8h 30m', stops: 1, source: 'Estimate', isEstimate: true, tier: 'budget', bookingUrl: links.googleFlights, comparisonLinks: links },
-        { from: origin, to: destination, price: vp, date: departureDate, airline: pick(valueAirlines), duration: '~6h 15m', stops: 0, source: 'Estimate', isEstimate: true, tier: 'value', bookingUrl: links.skyscanner, comparisonLinks: links },
-        { from: origin, to: destination, price: pp, date: departureDate, airline: pick(premAirlines), duration: '~6h 00m', stops: 0, cabin: 'Business Class', source: 'Estimate', isEstimate: true, tier: 'premium', bookingUrl: links.kayak, comparisonLinks: links },
+        { ...base, id: `est_flt_budget_${departureDate}`, price: bp, airline: 'Economy fare (estimate)', tier: 'budget' },
+        { ...base, id: `est_flt_value_${departureDate}`, price: vp, airline: 'Best-value fare (estimate)', tier: 'value' },
+        { ...base, id: `est_flt_prem_${departureDate}`, price: pp, airline: 'Business fare (estimate)', cabin: 'Business Class', tier: 'premium' },
     ];
 }
 
-function generateSmartHotels(params: { destination: string; checkIn: string; checkOut: string; nights: number; budget: string }): Hotel[] {
-    const { destination, checkIn, checkOut, nights, budget } = params;
+export function generateSmartHotels(params: {
+    destination: string;
+    checkIn: string;
+    checkOut: string;
+    nights: number;
+    budget: string;
+}): Hotel[] {
+    const { destination, checkIn, checkOut, budget } = params;
     const [bp, mp, lp] = estimateHotelPrices(budget);
     const links = buildHotelLinks(destination, checkIn, checkOut);
     const city = destination.split(',')[0].trim();
+    const base = { city, roomType: 'Typical double room, per night (estimate)', source: 'Market Estimate', isEstimate: true, bookingUrl: links.bookingCom, comparisonLinks: links };
     return [
-        { city, name: `The ${city} Central Inn`, price: bp, rating: 7.8, stars: 3, roomType: 'Standard Room', source: 'Estimate', isEstimate: true, tier: 'budget', tag: 'cheapest', amenities: ['WiFi', 'Breakfast available'], bookingUrl: links.bookingCom, comparisonLinks: links },
-        { city, name: `Grand ${city} Hotel & Spa`, price: mp, rating: 8.6, stars: 4, roomType: 'Superior Room', source: 'Estimate', isEstimate: true, tier: 'mid-range', tag: 'best-value', amenities: ['WiFi', 'Breakfast included', 'Gym', 'AC'], bookingUrl: links.bookingCom, comparisonLinks: links },
-        { city, name: `The ${city} Luxury Resort`, price: lp, rating: 9.3, stars: 5, roomType: 'Deluxe Suite', source: 'Estimate', isEstimate: true, tier: 'luxury', tag: 'best-rated', amenities: ['WiFi', 'Breakfast', 'Spa', 'Pool', 'Concierge'], bookingUrl: links.agoda, comparisonLinks: links },
+        { ...base, id: `est_htl_budget_${city.toLowerCase()}`, name: `Budget stays in ${city}`, price: bp, tier: 'budget', tag: 'cheapest' },
+        { ...base, id: `est_htl_mid_${city.toLowerCase()}`, name: `Mid-range hotels in ${city}`, price: mp, tier: 'mid-range', tag: 'best-value' },
+        { ...base, id: `est_htl_lux_${city.toLowerCase()}`, name: `Luxury hotels in ${city}`, price: lp, tier: 'luxury', tag: 'best-rated', bookingUrl: links.agoda },
     ];
+}
+
+/** Real flights from the search engine; labelled estimates only when nothing comes back. */
+export async function procureFlights(params: {
+    originCity: string;
+    destinationCity: string;
+    departureDate: string;
+    returnDate?: string;
+    adults?: number;
+    budget?: string;
+    currency?: string;
+}): Promise<Flight[]> {
+    const { originCity, destinationCity, departureDate, returnDate, adults = 1, budget = 'moderate', currency = 'USD' } = params;
+    try {
+        const result = await searchFlights({
+            origin: originCity,
+            destination: destinationCity,
+            departDate: departureDate,
+            returnDate: returnDate || null,
+            adults,
+            currency,
+            surface: 'trip-flights',
+        });
+        if (result.options.length) return result.options.slice(0, 12).map(flightOptionToLegacy);
+    } catch (err: any) {
+        console.warn('[Agent 3: Flights] search failed, using estimates:', err?.message || err);
+    }
+    return generateSmartFlights({ origin: originCity, destination: destinationCity, departureDate, returnDate, budget });
+}
+
+/** Real hotels from the search engine; labelled estimates only when nothing comes back. */
+export async function procureHotels(params: {
+    destinationCity: string;
+    checkIn: string;
+    checkOut: string;
+    nights: number;
+    adults?: number;
+    budget?: string;
+    currency?: string;
+    placeId?: string | null;
+    center?: { lat: number; lng: number } | null;
+    countryCode?: string | null;
+}): Promise<Hotel[]> {
+    const { destinationCity, checkIn, checkOut, nights, adults = 2, budget = 'moderate', currency = 'USD' } = params;
+    const city = destinationCity.split(',')[0].trim();
+    try {
+        const result = await searchHotels({
+            destination: destinationCity,
+            placeId: params.placeId,
+            center: params.center,
+            countryCode: params.countryCode,
+            checkIn,
+            checkOut,
+            adults,
+            currency,
+            surface: 'trip-hotels',
+        });
+        if (result.options.length) return result.options.slice(0, 12).map((h) => hotelOptionToLegacy(h, city));
+    } catch (err: any) {
+        console.warn('[Agent 3: Hotels] search failed, using estimates:', err?.message || err);
+    }
+    return generateSmartHotels({ destination: destinationCity, checkIn, checkOut, nights, budget });
 }
 
 // ─── Main Agent ───────────────────────────────────────────────────────────────
 
 export async function researchAgent(plan: PlanResult, input: AgentInput): Promise<ResearchResult> {
-    console.log('[Agent 3: Research] Starting market research...');
+    console.log('[Agent 3: Research] Starting market & venue research...');
 
-    if (!plan.plan.length) return { flights: [], hotels: [], placeDetails: {}, error: 'missing_required_data', details: 'No plan provided' };
+    if (!plan.plan.length) {
+        return { flights: [], hotels: [], placeDetails: {}, error: 'missing_required_data', details: 'No plan provided' };
+    }
 
-    const flights: Flight[] = [];
-    const hotels: Hotel[] = [];
     const placeDetails: Record<string, PlaceDetail> = {};
-    const allCities = new Set(plan.plan.map(d => d.city));
-    const allActivities = Array.from(new Set(plan.plan.flatMap(d => d.activities))).slice(0, 15);
+    const allCities = new Set(plan.plan.map((d) => d.city));
+    // Every stop gets verified details (results are cached, so there is no cap).
+    const allActivities = Array.from(new Set(plan.plan.flatMap((d) => d.activities)));
+
+    const depDate = input.startDate || new Date(Date.now() + 14 * 86400_000).toISOString().split('T')[0];
+    const checkOutDate =
+        input.endDate ||
+        new Date(new Date(`${depDate}T12:00:00Z`).getTime() + Math.max(1, input.days) * 86400_000)
+            .toISOString()
+            .split('T')[0];
 
     try {
-        // Parallel data gathering
-        await Promise.all([
-            // Flight Search (Simulated for speed, but structure ready for Amadeus)
-            (async () => {
-                const origin = input.originCity || 'LHR';
-                const dest = input.destination;
-                const depDate = input.startDate || new Date().toISOString().split('T')[0];
-                const estimates = generateSmartFlights({ origin, destination: dest, departureDate: depDate, budget: input.budget });
-                flights.push(...estimates);
-            })(),
-            // Hotel Search
-            (async () => {
-                const dest = input.destination;
-                const checkIn = input.startDate || new Date().toISOString().split('T')[0];
-                const estimates = generateSmartHotels({ destination: dest, checkIn, checkOut: '', nights: input.days, budget: input.budget });
-                hotels.push(...estimates);
-            })(),
-            // Activity Details
-            (async () => {
-                const activityCityMap: Record<string, string> = {};
-                plan.plan.forEach(day => {
-                    day.activities.forEach(act => {
-                        activityCityMap[act] = day.city;
-                    });
-                });
-
-                for (const activity of allActivities) {
-                    const city = activityCityMap[activity] || input.destination;
-                    const detail = await googlePlaceDetails(activity, city);
-                    if (detail) placeDetails[activity] = detail;
-                }
-            })()
+        const originLabel = input.originCity?.trim() || 'HEL';
+        const [flights, hotels, weather, currency, geoList] = await Promise.all([
+            input.includeFlights
+                ? procureFlights({
+                      originCity: originLabel,
+                      destinationCity: input.destination,
+                      departureDate: depDate,
+                      returnDate: checkOutDate,
+                      budget: input.budget,
+                      currency: input.currency || 'USD',
+                  })
+                : Promise.resolve(
+                      generateSmartFlights({
+                          origin: originLabel,
+                          destination: input.destination,
+                          departureDate: depDate,
+                          returnDate: checkOutDate,
+                          budget: input.budget,
+                      })
+                  ),
+            input.includeHotels
+                ? procureHotels({
+                      destinationCity: input.destination,
+                      checkIn: depDate,
+                      checkOut: checkOutDate,
+                      nights: Math.max(1, input.days - 1),
+                      budget: input.budget,
+                      currency: input.currency || 'USD',
+                      placeId: input.resolvedDestination?.placeId,
+                      center: input.resolvedDestination?.center,
+                      countryCode: input.resolvedDestination?.countryCode,
+                  })
+                : Promise.resolve(
+                      generateSmartHotels({
+                          destination: input.destination,
+                          checkIn: depDate,
+                          checkOut: checkOutDate,
+                          nights: Math.max(1, input.days - 1),
+                          budget: input.budget,
+                      })
+                  ),
+            openWeatherForecast(input.destination, input.resolvedDestination?.center).catch(() => null),
+            getCurrencyRates(input.currency || 'USD').catch(() => null),
+            input.resolvedDestination ? Promise.resolve(null) : googleGeocode(input.destination).catch(() => null),
         ]);
 
-        console.log(`[Agent 3: Research] Found ${flights.length} flights, ${hotels.length} hotels, and ${Object.keys(placeDetails).length} place details.`);
+        // Build lookup map of known placeIds from Agent 1's Truth Pool to skip redundant searchText calls
+        const knownPlaceIdMap = new Map<string, string>();
+        for (const v of input.discoveredVenues || []) {
+            if (v?.name && v?.placeId) {
+                knownPlaceIdMap.set(String(v.name).toLowerCase().trim(), String(v.placeId));
+            }
+        }
+        // The planner's own place IDs are authoritative.
+        for (const day of plan.plan) {
+            day.activities.forEach((name, i) => {
+                const id = day.activityPlaceIds?.[i];
+                if (id) knownPlaceIdMap.set(name.toLowerCase().trim(), id);
+            });
+        }
+
+        // Fetch verified Google Places details + Air Quality in bounded parallel batches
+        const activityCityMap: Record<string, string> = {};
+        plan.plan.forEach((day) => {
+            day.activities.forEach((act) => {
+                activityCityMap[act] = day.city;
+            });
+        });
+
+        const BATCH_SIZE = 10;
+        for (let i = 0; i < allActivities.length; i += BATCH_SIZE) {
+            const batch = allActivities.slice(i, i + BATCH_SIZE);
+            await Promise.all(
+                batch.map(async (activity) => {
+                    const city = activityCityMap[activity] || input.destination;
+                    const knownId = knownPlaceIdMap.get(activity.toLowerCase().trim());
+                    const detail = await googlePlaceDetails(activity, city, knownId);
+                    if (detail) {
+                        placeDetails[activity] = detail as PlaceDetail;
+                    }
+                })
+            );
+        }
+
+        const firstGeo = input.resolvedDestination
+            ? input.resolvedDestination.center
+            : Array.isArray(geoList) && geoList[0]
+            ? { lat: geoList[0].lat, lng: geoList[0].lon }
+            : undefined;
+
+        console.log(
+            `[Agent 3: Research] Found ${flights.length} flights, ${hotels.length} hotels, ${Object.keys(placeDetails).length} place details, weather=${Boolean(weather)}.`
+        );
 
         return {
             flights,
             hotels,
             placeDetails,
-            details: `Acquired market data for ${allCities.size} cities and ${allActivities.length} activities.`
+            weather: weather || undefined,
+            currency: currency || undefined,
+            locationCoords: firstGeo,
+            details: `Acquired market data for ${allCities.size} city/cities and ${Object.keys(placeDetails).length} verified venues.`,
         };
     } catch (error: any) {
         console.error('[Agent 3: Research] Failed:', error);

@@ -1,220 +1,130 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Cpu, DollarSign, BarChart3, ArrowUpDown } from 'lucide-react';
+import { useState } from 'react';
+import { Cpu, DollarSign, Activity, AlertTriangle, Map as MapIcon, PiggyBank } from 'lucide-react';
+import {
+    PeriodPicker, StatCard, Panel, RankTable, StackedDailyBars, ErrorNote, useReport,
+    fmtInt, fmtCompact, fmtUsd, fmtPct, type PeriodValue,
+} from '@/components/admin/dashboard-ui';
 
-interface UsageSummary {
-    totalTokens: number;
-    totalInputTokens: number;
-    totalOutputTokens: number;
-    totalCost: number;
-    totalRequests: number;
-    period: string;
-}
-
-interface LogEntry {
-    id: string;
-    feature: string;
-    tokens: number;
-    inputTokens: number;
-    outputTokens: number;
-    cost: number;
-    model: string;
-    userId: string;
-    createdAt: string;
+type Row = Record<string, any>;
+interface UsageReport {
+    ai: {
+        summary: {
+            requests: number; inputTokens: number; outputTokens: number; totalTokens: number; cost: number;
+            failures: number; fallbacks: number; avgLatencyMs: number;
+            itineraryRuns: number; avgCostPerItinerary: number; avgTokensPerItinerary: number;
+        };
+        dailyByModel: Row[]; byFeature: Row[]; byModel: Row[]; topUsers: Row[];
+        guest: { requests: number; tokens: number; cost: number };
+        recent: Row[];
+    };
+    api: {
+        summary: { calls: number; billable: number; cacheHits: number; cost: number; saved: number; errors: number };
+        daily: Row[]; byEndpoint: Row[];
+    };
 }
 
 export default function AdminUsagePage() {
-    const [summary, setSummary] = useState<UsageSummary | null>(null);
-    const [grouped, setGrouped] = useState<Record<string, { tokens: number; cost: number; count: number }>>({});
-    const [logs, setLogs] = useState<LogEntry[]>([]);
-    const [daily, setDaily] = useState<{ date: string; tokens: number; cost: number; count: number }[]>([]);
-    const [period, setPeriod] = useState('30d');
-    const [groupBy, setGroupBy] = useState('feature');
-    const [loading, setLoading] = useState(true);
-
-    useEffect(() => {
-        setLoading(true);
-        fetch(`/api/admin/usage?period=${period}&groupBy=${groupBy}`)
-            .then(r => r.json())
-            .then(data => {
-                setSummary(data.summary);
-                setGrouped(data.grouped || {});
-                setLogs(data.recentLogs || []);
-                setDaily(data.daily || []);
-                setLoading(false);
-            })
-            .catch(() => setLoading(false));
-    }, [period, groupBy]);
+    const [period, setPeriod] = useState<PeriodValue>({ period: '30d' });
+    const { data, error, loading } = useReport<UsageReport>('/api/admin/usage', period);
+    const ai = data?.ai.summary;
+    const api = data?.api.summary;
+    const hitRate = api && api.calls ? (100 * api.cacheHits) / api.calls : 0;
 
     return (
-        <div className="space-y-8">
-            <div className="flex items-center justify-between">
+        <div className="space-y-6">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
                 <div>
-                    <h1 className="text-3xl font-bold tracking-tight">Usage Analytics</h1>
-                    <p className="text-muted-foreground mt-2">Deep-dive into AI token usage and costs.</p>
+                    <h1 className="text-3xl font-bold tracking-tight">Usage &amp; Costs</h1>
+                    <p className="mt-2 text-muted-foreground">AI tokens per call and paid API calls, priced at list rates.</p>
                 </div>
-                <div className="flex gap-2">
-                    {['7d', '30d', 'all'].map((p) => (
-                        <button
-                            key={p}
-                            onClick={() => setPeriod(p)}
-                            className={`px-3 py-1.5 text-sm rounded-md transition-colors ${
-                                period === p ? 'bg-primary text-primary-foreground' : 'bg-muted hover:bg-muted/80'
-                            }`}
-                        >
-                            {p === '7d' ? '7 Days' : p === '30d' ? '30 Days' : 'All Time'}
-                        </button>
-                    ))}
-                </div>
+                <PeriodPicker value={period} onChange={setPeriod} />
             </div>
 
-            {/* Summary Cards */}
-            {summary && (
-                <div className="grid gap-4 md:grid-cols-4">
-                    <Card>
-                        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                            <CardTitle className="text-sm font-medium">Total Tokens</CardTitle>
-                            <Cpu className="h-4 w-4 text-muted-foreground" />
-                        </CardHeader>
-                        <CardContent>
-                            <div className="text-2xl font-bold">{summary.totalTokens.toLocaleString()}</div>
-                            <p className="text-xs text-muted-foreground">
-                                In: {summary.totalInputTokens.toLocaleString()} | Out: {summary.totalOutputTokens.toLocaleString()}
-                            </p>
-                        </CardContent>
-                    </Card>
-                    <Card className="border-primary/20 bg-primary/5">
-                        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                            <CardTitle className="text-sm font-medium">Total Cost</CardTitle>
-                            <DollarSign className="h-4 w-4 text-primary" />
-                        </CardHeader>
-                        <CardContent>
-                            <div className="text-2xl font-bold text-primary">${summary.totalCost.toFixed(4)}</div>
-                        </CardContent>
-                    </Card>
-                    <Card>
-                        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                            <CardTitle className="text-sm font-medium">API Calls</CardTitle>
-                            <BarChart3 className="h-4 w-4 text-muted-foreground" />
-                        </CardHeader>
-                        <CardContent>
-                            <div className="text-2xl font-bold">{summary.totalRequests.toLocaleString()}</div>
-                        </CardContent>
-                    </Card>
-                    <Card>
-                        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                            <CardTitle className="text-sm font-medium">Avg Cost/Call</CardTitle>
-                            <ArrowUpDown className="h-4 w-4 text-muted-foreground" />
-                        </CardHeader>
-                        <CardContent>
-                            <div className="text-2xl font-bold">
-                                ${summary.totalRequests > 0 ? (summary.totalCost / summary.totalRequests).toFixed(6) : '0.00'}
-                            </div>
-                        </CardContent>
-                    </Card>
+            {error && <ErrorNote message={error} />}
+            {loading && !data && <p className="text-sm text-muted-foreground">Loading…</p>}
+
+            {ai && api && (
+                <div className={`space-y-6 ${loading ? 'opacity-60' : ''}`}>
+                    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+                        <StatCard label="Total estimated cost" value={fmtUsd(ai.cost + api.cost)} icon={<DollarSign className="h-4 w-4 text-muted-foreground" />}
+                            hint={`AI ${fmtUsd(ai.cost)} · APIs ${fmtUsd(api.cost)}`} />
+                        <StatCard label="AI tokens" value={fmtCompact(ai.totalTokens)} icon={<Cpu className="h-4 w-4 text-muted-foreground" />}
+                            hint={`${fmtCompact(ai.inputTokens)} in · ${fmtCompact(ai.outputTokens)} out`} />
+                        <StatCard label="AI calls" value={fmtInt(ai.requests)} icon={<Activity className="h-4 w-4 text-muted-foreground" />}
+                            hint={`avg ${(ai.avgLatencyMs / 1000).toFixed(1)}s`} />
+                        <StatCard label="Cost per itinerary" value={fmtUsd(ai.avgCostPerItinerary)}
+                            hint={`${fmtInt(ai.itineraryRuns)} runs · ${fmtCompact(ai.avgTokensPerItinerary)} tokens each (AI only)`} />
+                        <StatCard label="Failed / fallback" value={`${fmtInt(ai.failures)} / ${fmtInt(ai.fallbacks)}`}
+                            icon={<AlertTriangle className="h-4 w-4 text-muted-foreground" />}
+                            hint={ai.requests ? `${fmtPct((100 * ai.failures) / ai.requests)} failed · OpenRouter → Gemini` : undefined} />
+                        <StatCard label="Saved by cache" value={fmtUsd(api.saved)} icon={<PiggyBank className="h-4 w-4 text-muted-foreground" />}
+                            hint={`${fmtPct(hitRate)} of ${fmtInt(api.calls)} API lookups`} />
+                    </div>
+
+                    <Panel title="AI cost per day, by model">
+                        <StackedDailyBars rows={data!.ai.dailyByModel} categoryKey="model" valueKey="cost" format={fmtUsd} />
+                    </Panel>
+
+                    <div className="grid gap-6 lg:grid-cols-2">
+                        <Panel title="By feature">
+                            <RankTable rows={data!.ai.byFeature} barKey="cost" columns={[
+                                { key: 'key', label: 'Feature' },
+                                { key: 'requests', label: 'Calls', render: (r) => fmtInt(r.requests) },
+                                { key: 'input_tokens', label: 'In', render: (r) => fmtCompact(r.input_tokens) },
+                                { key: 'output_tokens', label: 'Out', render: (r) => fmtCompact(r.output_tokens) },
+                                { key: 'cost', label: 'Cost', render: (r) => fmtUsd(r.cost) },
+                            ]} />
+                        </Panel>
+                        <Panel title="By model">
+                            <RankTable rows={data!.ai.byModel} barKey="cost" columns={[
+                                { key: 'key', label: 'Model', render: (r) => `${r.key} (${r.provider})` },
+                                { key: 'requests', label: 'Calls', render: (r) => fmtInt(r.requests) },
+                                { key: 'avg_latency_ms', label: 'Avg. time', render: (r) => `${(r.avg_latency_ms / 1000).toFixed(1)}s` },
+                                { key: 'cost', label: 'Cost', render: (r) => fmtUsd(r.cost) },
+                            ]} />
+                        </Panel>
+                        <Panel title="Top users by AI cost"
+                            action={<span className="text-xs text-muted-foreground">Guests: {fmtInt(data!.ai.guest.requests)} calls · {fmtUsd(data!.ai.guest.cost)}</span>}>
+                            <RankTable rows={data!.ai.topUsers} barKey="cost" columns={[
+                                { key: 'email', label: 'User', render: (r) => r.email || `${String(r.user_id).slice(0, 8)}…` },
+                                { key: 'requests', label: 'Calls', render: (r) => fmtInt(r.requests) },
+                                { key: 'tokens', label: 'Tokens', render: (r) => fmtCompact(r.tokens) },
+                                { key: 'cost', label: 'Cost', render: (r) => fmtUsd(r.cost) },
+                            ]} />
+                        </Panel>
+                        <Panel title="Paid APIs (Google Maps, flights, voice)" action={<MapIcon className="h-4 w-4 text-muted-foreground" />}>
+                            <RankTable rows={data!.api.byEndpoint} barKey="calls" empty="No paid API calls logged yet." columns={[
+                                { key: 'endpoint', label: 'Endpoint', render: (r) => `${r.provider} · ${r.endpoint}` },
+                                { key: 'billable', label: 'Billed', render: (r) => fmtInt(r.billable) },
+                                { key: 'hit_rate', label: 'Cache hits', render: (r) => fmtPct(r.hit_rate) },
+                                { key: 'cost', label: 'Cost', render: (r) => fmtUsd(r.cost) },
+                                { key: 'saved', label: 'Saved', render: (r) => fmtUsd(r.saved) },
+                            ]} />
+                        </Panel>
+                    </div>
+
+                    <Panel title="Paid API cost per day, by provider">
+                        <StackedDailyBars rows={data!.api.daily} categoryKey="provider" valueKey="cost" format={fmtUsd} />
+                    </Panel>
+
+                    <Panel title="Recent AI calls">
+                        <div className="overflow-x-auto">
+                            <RankTable rows={data!.ai.recent} limit={15} columns={[
+                                { key: 'created_at', label: 'Time', render: (r) => new Date(r.created_at).toLocaleString() },
+                                { key: 'feature', label: 'Feature', align: 'left' },
+                                { key: 'model', label: 'Model', align: 'left' },
+                                { key: 'input_tokens', label: 'In', render: (r) => fmtInt(r.input_tokens) },
+                                { key: 'output_tokens', label: 'Out', render: (r) => fmtInt(r.output_tokens) },
+                                { key: 'cost', label: 'Cost', render: (r) => fmtUsd(r.cost) },
+                                { key: 'success', label: 'Status', render: (r) => (r.success ? (r.fell_back ? 'ok (fallback)' : 'ok') : 'failed') },
+                                { key: 'user_id', label: 'User', render: (r) => r.user_id ?? 'guest' },
+                            ]} />
+                        </div>
+                    </Panel>
                 </div>
             )}
-
-            {/* Group By Selector + Breakdown */}
-            <Card>
-                <CardHeader className="flex flex-row items-center justify-between">
-                    <CardTitle>Breakdown</CardTitle>
-                    <div className="flex gap-1">
-                        {['feature', 'model', 'user'].map((g) => (
-                            <button
-                                key={g}
-                                onClick={() => setGroupBy(g)}
-                                className={`px-3 py-1 text-xs rounded-md capitalize transition-colors ${
-                                    groupBy === g ? 'bg-primary text-primary-foreground' : 'bg-muted hover:bg-muted/80'
-                                }`}
-                            >
-                                By {g}
-                            </button>
-                        ))}
-                    </div>
-                </CardHeader>
-                <CardContent>
-                    {loading ? (
-                        <p className="text-sm text-muted-foreground">Loading...</p>
-                    ) : (
-                        <div className="space-y-2">
-                            {Object.entries(grouped)
-                                .sort(([, a], [, b]) => b.cost - a.cost)
-                                .map(([key, stats]) => {
-                                    const maxCost = Math.max(...Object.values(grouped).map(g => g.cost));
-                                    const barWidth = maxCost > 0 ? (stats.cost / maxCost) * 100 : 0;
-                                    return (
-                                        <div key={key} className="flex items-center gap-4">
-                                            <span className="text-sm font-medium w-32 truncate capitalize">{key.replace(/-/g, ' ')}</span>
-                                            <div className="flex-1 h-6 bg-muted rounded-full overflow-hidden relative">
-                                                <div
-                                                    className="h-full bg-primary/30 rounded-full transition-all"
-                                                    style={{ width: `${barWidth}%` }}
-                                                />
-                                                <span className="absolute inset-0 flex items-center px-3 text-xs font-mono">
-                                                    {stats.tokens.toLocaleString()} tokens
-                                                </span>
-                                            </div>
-                                            <span className="text-sm font-mono w-24 text-right">${stats.cost.toFixed(6)}</span>
-                                            <span className="text-xs text-muted-foreground w-16 text-right">{stats.count} calls</span>
-                                        </div>
-                                    );
-                                })}
-                            {Object.keys(grouped).length === 0 && (
-                                <p className="text-sm text-muted-foreground">No data for this period.</p>
-                            )}
-                        </div>
-                    )}
-                </CardContent>
-            </Card>
-
-            {/* Recent Logs Table */}
-            <Card>
-                <CardHeader>
-                    <CardTitle>Recent API Calls</CardTitle>
-                </CardHeader>
-                <CardContent>
-                    <div className="overflow-x-auto">
-                        <table className="w-full text-sm text-left">
-                            <thead className="text-xs text-muted-foreground uppercase bg-muted/50">
-                                <tr>
-                                    <th className="px-3 py-2">Feature</th>
-                                    <th className="px-3 py-2">Model</th>
-                                    <th className="px-3 py-2 text-right">Input</th>
-                                    <th className="px-3 py-2 text-right">Output</th>
-                                    <th className="px-3 py-2 text-right">Cost</th>
-                                    <th className="px-3 py-2">User</th>
-                                    <th className="px-3 py-2">Time</th>
-                                </tr>
-                            </thead>
-                            <tbody className="divide-y">
-                                {logs.map((log) => (
-                                    <tr key={log.id} className="hover:bg-muted/30 transition-colors">
-                                        <td className="px-3 py-2 capitalize">{log.feature?.replace(/-/g, ' ')}</td>
-                                        <td className="px-3 py-2 font-mono text-xs">{log.model || '—'}</td>
-                                        <td className="px-3 py-2 text-right font-mono text-xs">{(log.inputTokens || 0).toLocaleString()}</td>
-                                        <td className="px-3 py-2 text-right font-mono text-xs">{(log.outputTokens || 0).toLocaleString()}</td>
-                                        <td className="px-3 py-2 text-right font-mono text-xs">${(log.cost || 0).toFixed(6)}</td>
-                                        <td className="px-3 py-2 font-mono text-xs">{log.userId}</td>
-                                        <td className="px-3 py-2 text-xs text-muted-foreground">
-                                            {log.createdAt ? new Date(log.createdAt).toLocaleString() : '—'}
-                                        </td>
-                                    </tr>
-                                ))}
-                                {logs.length === 0 && (
-                                    <tr>
-                                        <td colSpan={7} className="px-3 py-4 text-center text-muted-foreground">
-                                            No usage logs found.
-                                        </td>
-                                    </tr>
-                                )}
-                            </tbody>
-                        </table>
-                    </div>
-                </CardContent>
-            </Card>
         </div>
     );
 }

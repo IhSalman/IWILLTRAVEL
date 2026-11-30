@@ -12,7 +12,7 @@
 
 import { NextResponse } from 'next/server';
 import { requireAuth } from '@/utils/auth';
-import { generateContent, logAiUsage } from '@/utils/ai-config';
+import { generateContent } from '@/utils/ai-config';
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const MAX_BASE64_LENGTH = 14_000_000; // ~10 MB
@@ -81,19 +81,13 @@ Extract the following fields and return ONLY valid JSON, no markdown, no explana
 }
 If you cannot determine a field, use null. Always provide a best-guess for currency based on symbols ($ → USD, € → EUR, £ → GBP, ¥ → JPY).`;
 
-    const { text, usage, model } = await generateContent(prompt, {
+    const { text } = await generateContent(prompt, {
       role: 'analytical',
       json: true,
-      image: { mimeType: safeMime, data: imageBase64 }
+      image: { mimeType: safeMime, data: imageBase64 },
+      usage: { userId: authResult.user.id, feature: 'receipt-ocr' },
     });
 
-    // Log usage (non-blocking)
-    logAiUsage({
-      userId: authResult.user.id,
-      featureType: 'receipt-ocr',
-      ...usage,
-      model,
-    }).catch(() => {});
 
     // ── Parse and Validate AI Response ──
     let extracted: Record<string, any> = {};

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { requireAuth } from '@/utils/auth';
-import { generateContent, logAiUsage } from '@/utils/ai-config';
+import { generateContent } from '@/utils/ai-config';
 
 const MAX_CONTENT_LENGTH = 5_000;
 
@@ -35,20 +35,12 @@ Respond with ONLY valid JSON in this format:
 Post Content:
 ${content}`;
 
-        const result = await generateContent(systemPrompt, { 
-            role: 'analytical', 
-            json: true 
+        const result = await generateContent(systemPrompt, {
+            role: 'analytical',
+            json: true,
+            usage: { userId: authResult.user.id, feature: 'tag-post' },
         });
 
-        // Log token usage
-        logAiUsage({
-            userId: authResult.user.id,
-            featureType: 'tag-post',
-            inputTokens: result.usage.inputTokens,
-            outputTokens: result.usage.outputTokens,
-            totalTokens: result.usage.totalTokens,
-            model: result.model,
-        }).catch(() => {});
 
         try {
             return NextResponse.json(JSON.parse(result.text.trim()));

@@ -1,22 +1,63 @@
 'use client';
 
-import React from 'react';
-import { Plane, Clock, ArrowRight, ExternalLink, Zap, Star, Shield, Info, TrendingDown } from 'lucide-react';
+import React, { useMemo } from 'react';
+import { Plane, Clock, ArrowRight, ExternalLink, Zap, Star, Shield, Info, TrendingDown, Search } from 'lucide-react';
+import { Link } from '@/i18n/routing';
 import type { Flight } from '@/app/api/agent-itinerary/types';
+import type { FlightOption } from '@/lib/travel-search/types';
+import { analyzeFlights } from '@/lib/travel-search/analyze';
+import { FlightResults } from '@/components/travel-search/FlightResults';
 
 interface Props {
     flights: Flight[];
     origin?: string;
     destination?: string;
+    departDate?: string;
+    returnDate?: string;
+}
+
+/** Pre-filled /flight-search link for this trip. */
+function searchHref(origin?: string, destination?: string, departDate?: string, returnDate?: string): string | null {
+    if (!origin || !destination || !departDate) return null;
+    const q = new URLSearchParams({ from: origin.split(',')[0].trim(), to: destination.split(',')[0].trim(), depart: departDate.slice(0, 10) });
+    if (returnDate) q.set('return', returnDate.slice(0, 10));
+    return `/flight-search?${q}`;
+}
+
+function SearchCta({ href, text }: { href: string | null; text: string }) {
+    if (!href) return null;
+    return (
+        <Link href={href} className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-sky-600 text-white text-sm font-bold hover:bg-sky-700 transition-colors">
+            <Search className="h-4 w-4" /> {text}
+        </Link>
+    );
 }
 
 const TIER_CONFIG = {
-    budget: { label: 'Budget', color: '#00FFB3', bg: 'rgba(0,255,179,0.08)', border: 'rgba(0,255,179,0.25)', icon: <TrendingDown className="w-4 h-4" /> },
-    value: { label: 'Best Value', color: '#00D4FF', bg: 'rgba(0,212,255,0.08)', border: 'rgba(0,212,255,0.25)', icon: <Star className="w-4 h-4" /> },
+    budget: { label: 'Budget', color: '#80ad88', bg: 'rgba(0,255,179,0.08)', border: 'rgba(0,255,179,0.25)', icon: <TrendingDown className="w-4 h-4" /> },
+    value: { label: 'Best Value', color: '#f3b87f', bg: 'rgba(0,212,255,0.08)', border: 'rgba(0,212,255,0.25)', icon: <Star className="w-4 h-4" /> },
     premium: { label: 'Premium', color: '#8B5CF6', bg: 'rgba(139,92,246,0.08)', border: 'rgba(139,92,246,0.25)', icon: <Shield className="w-4 h-4" /> },
 };
 
-export default function FlightAnalysisTab({ flights, origin, destination }: Props) {
+export default function FlightAnalysisTab({ flights, origin, destination, departDate, returnDate }: Props) {
+    const href = searchHref(origin, destination, departDate || flights?.[0]?.date, returnDate);
+    const options = useMemo(() => (flights || []).map((f) => f.option).filter((o): o is FlightOption => !!o), [flights]);
+    const currency = options[0]?.currency || 'USD';
+    const analysis = useMemo(() => analyzeFlights(options, { currency }), [options, currency]);
+
+    if (options.length > 0) {
+        return (
+            <div className="space-y-4">
+                <FlightResults options={options} analysis={analysis} currency={currency} adults={1} limit={5} seeAllHref={href || undefined} showFilters={false} />
+                {href && (
+                    <Link href={href} className="inline-flex items-center gap-1.5 text-sm text-sky-300 hover:text-sky-200">
+                        Change dates or see every flight <ArrowRight className="h-4 w-4" />
+                    </Link>
+                )}
+            </div>
+        );
+    }
+
     if (!flights || flights.length === 0) {
         return (
             <div className="flex flex-col items-center justify-center py-16 text-center">
@@ -28,24 +69,7 @@ export default function FlightAnalysisTab({ flights, origin, destination }: Prop
                     Enable <strong className="text-white/50">Flight Search</strong> in Step 8 and enter your departure city to get flight options.
                 </p>
                 <div className="flex flex-wrap gap-3 justify-center">
-                    {origin && destination ? (
-                        <>
-                            <a href={`https://www.google.com/travel/flights?q=Flights+from+${encodeURIComponent(origin)}+to+${encodeURIComponent(destination)}`}
-                                target="_blank" rel="noreferrer"
-                                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold hover:bg-blue-700 transition-colors">
-                                <ExternalLink className="h-4 w-4" /> Google Flights
-                            </a>
-                            <a href={`https://www.skyscanner.com`} target="_blank" rel="noreferrer"
-                                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white/5 border border-white/20 text-white text-sm font-bold hover:bg-white/10 transition-colors">
-                                <ExternalLink className="h-4 w-4" /> Skyscanner
-                            </a>
-                        </>
-                    ) : (
-                        <a href="https://www.google.com/travel/flights" target="_blank" rel="noreferrer"
-                            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold hover:bg-blue-700 transition-colors">
-                            <ExternalLink className="h-4 w-4" /> Search Google Flights
-                        </a>
-                    )}
+                    <SearchCta href={href} text="Search real flight prices" />
                 </div>
             </div>
         );
@@ -63,8 +87,9 @@ export default function FlightAnalysisTab({ flights, origin, destination }: Prop
                     <div>
                         <p className="text-amber-400 font-semibold text-sm">Price Estimates</p>
                         <p className="text-amber-400/70 text-xs mt-0.5 leading-relaxed">
-                            Real-time API unavailable. Prices shown are estimates based on your route and travel dates. Click <strong>"Check Prices"</strong> on any option to see live prices on booking sites.
+                            We couldn't load real fares for this trip, so these are rough estimates. Search real prices to compare actual flights.
                         </p>
+                        <div className="mt-3"><SearchCta href={href} text="Search real flight prices" /></div>
                     </div>
                 </div>
             )}
@@ -72,8 +97,8 @@ export default function FlightAnalysisTab({ flights, origin, destination }: Prop
             {/* Best Price Callout */}
             <div className="flex items-center justify-between p-4 rounded-2xl bg-white/5 border border-white/10">
                 <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-[#00FFB3]/20 flex items-center justify-center">
-                        <TrendingDown className="w-5 h-5 text-[#00FFB3]" />
+                    <div className="w-10 h-10 rounded-xl bg-[#80ad88]/20 flex items-center justify-center">
+                        <TrendingDown className="w-5 h-5 text-[#80ad88]" />
                     </div>
                     <div>
                         <p className="text-xs uppercase tracking-widest text-white/40 font-bold">Lowest Found</p>
@@ -140,7 +165,7 @@ export default function FlightAnalysisTab({ flights, origin, destination }: Prop
                                     )}
                                     <div>
                                         <p className="text-xs text-white/30 uppercase tracking-wider mb-0.5">Stops</p>
-                                        <p className="font-bold text-sm" style={{ color: flight.stops === 0 ? '#00FFB3' : '#FFB300' }}>
+                                        <p className="font-bold text-sm" style={{ color: flight.stops === 0 ? '#80ad88' : '#ee9d57' }}>
                                             {flight.stops === 0 ? 'Direct ✦' : `${flight.stops} stop`}
                                         </p>
                                     </div>
@@ -185,7 +210,7 @@ export default function FlightAnalysisTab({ flights, origin, destination }: Prop
             {/* Pro Tips */}
             <div className="p-4 rounded-2xl bg-white/3 border border-white/5">
                 <p className="text-xs font-bold text-white/40 uppercase tracking-widest mb-3 flex items-center gap-2">
-                    <Zap className="w-3.5 h-3.5 text-[#00FFB3]" /> Flight Tips
+                    <Zap className="w-3.5 h-3.5 text-[#80ad88]" /> Flight Tips
                 </p>
                 <ul className="space-y-1.5">
                     {[
@@ -195,7 +220,7 @@ export default function FlightAnalysisTab({ flights, origin, destination }: Prop
                         'Consider nearby airports for significant savings',
                     ].map((tip, i) => (
                         <li key={i} className="text-xs text-white/40 flex items-start gap-2">
-                            <span className="text-[#00FFB3] flex-shrink-0 mt-0.5">›</span> {tip}
+                            <span className="text-[#80ad88] flex-shrink-0 mt-0.5">›</span> {tip}
                         </li>
                     ))}
                 </ul>

@@ -1,5 +1,6 @@
 import { createClient } from '@/utils/supabase/server';
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
+import { trackEvent } from '@/lib/analytics/track-event';
 
 export async function GET(request: Request) {
     const { searchParams, origin } = new URL(request.url);
@@ -8,8 +9,13 @@ export async function GET(request: Request) {
 
     if (code) {
         const supabase = await createClient();
-        const { error } = await supabase.auth.exchangeCodeForSession(code);
+        const { data, error } = await supabase.auth.exchangeCodeForSession(code);
         if (!error) {
+            const user = data.user;
+            const createdAt = user?.created_at ? Date.parse(user.created_at) : 0;
+            const event = Date.now() - createdAt < 10 * 60 * 1000 ? 'signup' : 'login';
+            const provider = user?.app_metadata?.provider ?? 'email';
+            after(() => trackEvent(event, { provider }, { userId: user?.id, headers: request.headers }));
             return NextResponse.redirect(`${origin}${next}`);
         }
     }
